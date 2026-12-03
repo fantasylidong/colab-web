@@ -1,188 +1,518 @@
 # Colab Web
 
-自托管的多账户 Google Colab GPU 编排控制台与 AI 推理网关。通过统一的 WebUI 管理多个 Google Colab 账户、可视化解析并一键拉起 `.ipynb` 笔记本（支持 ComfyUI / vLLM / Llama.cpp 等）、自动配置 Cloudflare 固定域名隧道，并提供「按对话 / 虚拟 API Key 严格绑定 Colab 账户」的 OpenAI & Anthropic 兼容网关。
+自托管的多账户 Google Colab GPU 编排控制台与多模态 AI 网关。
+
+在一个 WebUI 里管理多个 Google Colab 账户，把 `.ipynb` 笔记本一键拉起成 GPU 服务（大模型、语音、向量、生图、视频，或任意 GitHub 项目），再通过统一的 OpenAI / Anthropic 兼容网关对外提供接口。每个对话和 API Key 都固定绑定到一个 Colab 账户，机器停着时收到请求会自动开机，空闲后自动关机。
 
 ---
 
-## 核心特性
+## 目录
 
-- **多 Colab 账户强隔离**：支持同时接入多个 Google 账户（Free / Pro / Pro+ / Ultra），凭证经 `MASTER_KEY` 派生的 Fernet 密钥加密存储于本地 SQLite；每次调用 `google-colab-cli` 时均在独立目录生成临时 `adc.json` 与独立的 `sessions.json`，任务结束后立即清理，杜绝串号与凭据泄漏。
-- **按对话 / 虚拟 API Key 绑定账户**：每个对话（Conversation）固定绑定一个 Colab 账户、一个笔记本模板及 GPU 规格；为对话签发的虚拟 API Key（`cw_...`）会自动路由至对应账户的运行实例，支持 **Auto-Wake 空闲唤醒**（收到消息或外部 API 请求时自动拉起该账户对应的 GPU 机器）。
-- **自动解析 `#@param` 笔记并无损拉起**：自动发现 `notebooks/`、上传目录及扩展目录（如独立仓库 `my-colab` 中的 `ComfyUI_PRO6000_Video_Studio.ipynb`、`LlamaCPP_H100_GGUF_Station.ipynb`、`vLLM_H100_Coding_Station.ipynb`）中的所有 `.ipynb` 文件，动态解析 Colab `#@param` 表单字段与 `#@title` 分组；启动时在临时副本中覆写参数并注入环境变量（如 `HF_TOKEN`、`CLOUDFLARED_TUNNEL_TOKEN`），**绝不修改原始 `.ipynb` 文件**。
-- **交互式 Google Drive 挂载**：当实例启用 `mount_drive` 且远程触发授权时，系统自动识别授权链接并在 WebUI 弹出授权引导框，粘贴验证码即可无缝继续执行。
-- **Cloudflare 固定域名（直连 / 反代双模式）**：内置 Cloudflare API v4 自动化，一键创建 Named Tunnel、配置 Ingress 并自动 Upsert `CNAME` 解析至 `<tunnel_id>.cfargotunnel.com`；支持 `direct_tunnel`（Colab 内直连隧道，低延迟）与 `control_plane_proxy`（控制面 SSH 隧道反代）双模式，实例停止后自动清理隧道与 DNS 记录。
-- **空闲自动停机省 CU**：内置后台 Watchdog 按 `idle_timeout_minutes` 监控活跃度，超时自动关停实例并按 GPU 费率（H100 / G4 / A100 / L4 / T4 / CPU）累计估算 Compute Units（CU）消耗。
-- **全局密钥库、上次配置记忆与加密备份复用**：在「密钥与配置库」一次保存 `HF_TOKEN`、`NGROK_AUTHTOKEN` 或任意自定义 Key（加密存库并支持开机自动注入），笔记页自动记忆上次启动参数，已签发的 `cw_...` Virtual API Key 支持随时解密复查，并支持用自定义口令导出/导入跨机器便携加密备份包（`.json`）与 `.env` 片段。
-- **AI 原生控制（内置 25 工具 MCP Server + ComfyUI 工作流桥接 + `SKILL.md`）**：内置 Streamable HTTP MCP Server（`/mcp`），支持签发带细粒度权限 Scope（`read`/`control`/`exec`/`comfyui`）的 `cwa_...` Agent 控制密钥，一键接入 Antigravity / Claude Code / Cursor；支持直接执行 `manifests.yaml` 语义化动作（下 LoRA、保存插件快照、热切换模型、测速）、远端单步 Python 执行、结构化事件遥测（`@@COLAB_WEB_EVENT`）、ComfyUI 工作流改参队列以及创作工坊工具集。
-- **离线创作工坊与图库（参考 Drawing Studio 深度融合）**：新增「创作工坊与图库」工作台与 PWA 手机端支持，内置 10 套视频/图像/精修工作流（MiniMax H3 `32 倍数 & 5+17k` 帧数硬约束自动对齐、MOSS Base/SFT 变体防呆、SeedVR2 三档预设、多 LoRA 独立槽位），支持 **提交即快照** 持久化任务队列、**混排分镜批量解析器**、**MOSS 可视化坐标排版器（含 6 套预设）**、**涂鸦蒙版编辑器**、**零算力离线图库 / 项目文件夹 / ZIP+JSON 旁车打包下载**、**GPU 防降级抢卡队列 & 独立 Drive 存储账号解耦**。
-- **OpenAI & Anthropic 多模态兼容网关**：同一个虚拟 Key、同一个 Base URL 覆盖对话（`/v1/chat/completions`、`/v1/messages`、`/v1/responses`，均支持 `stream: true` 流式）、向量与重排（`/v1/embeddings`、`/v1/rerank`）、语音（`/v1/audio/speech`、`/v1/audio/transcriptions`）、生图（`/v1/images/generations`）与异步视频（`/v1/videos`），外加任意路径的流式反向代理 `/gateway/proxy/{session_name}/...`，无缝接入 VS Code Cline / Roo Code、Claude Code 与各家 OpenAI SDK。
-- **开箱即用的多模态部署笔记**：除 ComfyUI / vLLM / llama.cpp 外，仓库内置 Ollama（多模态 LLM）、Speaches（语音转文字 + 文字转语音）、Infinity（向量 + 重排）、Xinference（全模态一体）四个工作站，以及可部署**任意 GitHub 项目**的通用应用启动器；应用本身没有鉴权时自动前置 API Key 鉴权代理。
+- [支持的功能](#支持的功能)
+- [快速开始](#快速开始)
+- [五分钟上手流程](#五分钟上手流程)
+- [使用说明](#使用说明)
+  - [1. Colab 账户](#1-colab-账户)
+  - [2. 笔记模板与启动](#2-笔记模板与启动)
+  - [3. 运行实例](#3-运行实例)
+  - [4. 对话与 API Key](#4-对话与-api-key)
+  - [5. 多模态网关](#5-多模态网关)
+  - [6. 语音生成页面](#6-语音生成页面)
+  - [7. 创作工坊与图库](#7-创作工坊与图库)
+  - [8. 部署任意 GitHub 项目](#8-部署任意-github-项目)
+  - [9. Cloudflare 固定域名](#9-cloudflare-固定域名)
+  - [10. 密钥与配置库](#10-密钥与配置库)
+  - [11. AI Agent 与 MCP 接入](#11-ai-agent-与-mcp-接入)
+  - [12. 编写自己的工作站笔记](#12-编写自己的工作站笔记)
+- [配置项](#配置项)
+- [开发与测试](#开发与测试)
+- [已知限制](#已知限制)
+- [目录结构](#目录结构)
+- [开源协议与免责声明](#开源协议与免责声明)
+
+---
+
+## 支持的功能
+
+### 能部署什么
+
+| 笔记本 | 部署内容 | 能力 | 建议 GPU |
+| --- | --- | --- | --- |
+| `Ollama_Multimodal_Station` | [Ollama](https://github.com/ollama/ollama) 模型库里的任意模型 | 对话、看图、工具调用、向量、语音 | L4 起 |
+| `Speaches_Audio_Station` | [Speaches](https://github.com/speaches-ai/speaches)：faster-whisper + Kokoro / Piper | 语音转文字、文字转语音 | T4 |
+| `Infinity_Embedding_Rerank_Station` | [Infinity](https://github.com/michaelfeil/infinity)：任意 Hugging Face 向量与重排模型 | 向量、重排 | T4 |
+| `Xinference_AllInOne_Station` | [Xinference](https://github.com/xorbitsai/inference)：自带模型库与 Web 管理界面 | 对话、向量、重排、生图、语音、视频 | A100 |
+| `Universal_App_Launcher` | 任意 GitHub 项目 | 取决于项目 | 按需 |
+| `hello_gpu_test` | 最小连通性测试服务 | — | T4 |
+| `vLLM_H100_Coding_Station` ¹ | vLLM 超长上下文编程工作站 | 对话、看图、工具调用 | H100 |
+| `LlamaCPP_H100_GGUF_Station` ¹ | llama.cpp GGUF 工作站 | 对话、看图、工具调用、向量 | H100 |
+| `ComfyUI_PRO6000_Video_Studio` ¹ | ComfyUI 视频工作站（Wan 2.2、MiniMax H3、LTX-2.5、HunyuanVideo 1.5） | 生图、视频 | G4 |
+
+¹ 这三个笔记维护在独立仓库里，不随本仓库分发。把它们所在的目录填进 `EXTRA_NOTEBOOKS_DIRS` 后会一并出现，见[外部笔记目录](#外部笔记目录)。
+
+### 平台功能
+
+| 功能 | 说明 | 入口 |
+| --- | --- | --- |
+| 多 Colab 账户隔离 | 同时接入多个 Google 账户，凭证加密存储，每次调用都使用独立的临时凭据目录 | 「Colab 账户」 |
+| 笔记解析与一键启动 | 自动解析 `#@param` 表单字段，在临时副本里覆写参数后执行，不修改原始笔记 | 「笔记模板」 |
+| GPU 抢卡与防降级 | 严格只要指定显卡，或按最低显存下限轮询候选卡；没卡时可自动排队 | 「笔记模板」启动面板 |
+| Google Drive 挂载 | 需要挂载时在 WebUI 里弹出授权引导；可用另一个账户的网盘做存储 | 启动面板、「运行实例」 |
+| 空闲自动停机 | 超过设定分钟数没有请求就关机，并按显卡费率估算已消耗的计算单元 | 启动面板 |
+| 对话级账户绑定与自动唤醒 | 对话绑定账户、笔记和显卡；收到请求时自动把机器拉起来 | 「对话与路由」 |
+| 多模态网关 | OpenAI / Anthropic 兼容：对话、向量、重排、语音、生图、异步视频，对话类接口支持流式 | `/gateway/v1/*` |
+| 语音生成页面 | 输入文字，选音色，在线试听并下载 | 「语音生成」 |
+| 创作工坊与图库 | 图像 / 视频任务队列、分镜批量解析、离线图库、打包下载 | 「创作工坊与图库」 |
+| Cloudflare 固定域名 | 自动创建命名隧道和 DNS 记录，给每台机器一个固定的 HTTPS 子域名 | 「Cloudflare 域名」 |
+| 密钥库与备份 | 集中保存 `HF_TOKEN` 等密钥并自动注入；加密导出 / 导入全部配置 | 「密钥与配置库」 |
+| AI Agent 控制 | 内置 25 个工具的 MCP Server，可让 Claude Code、Cursor 等直接开机、改参、出片 | `/mcp` |
+| 本地模拟模式 | 不需要 Google 账号和 GPU 就能完整体验所有流程 | `COLAB_PROVIDER=mock` |
 
 ---
 
 ## 快速开始
 
-### 方式一：Docker Compose 一键部署（推荐）
-
-1. 进入项目目录并准备环境变量文件：
+### 方式一：Docker Compose（推荐）
 
 ```bash
 cd colab-web
 cp .env.example .env
 ```
 
-2. 编辑 `.env`，建议至少设置一个随机的 `MASTER_KEY`：
+编辑 `.env`，至少设置一个随机的 `MASTER_KEY`（用于加密凭证和签发登录令牌，丢失后已保存的凭证无法解密）：
 
 ```bash
-# 生成 48 字节高强度随机主密钥
 python3 -c "import secrets; print(secrets.token_urlsafe(48))"
 ```
 
-> 如需读取存放在其他目录（例如同级 `my-colab` 仓库）中的 ComfyUI / vLLM / LlamaCPP 笔记本，请取消 `docker-compose.yml` 中 `../my-colab:/app/extra-notebooks:ro` 的注释，并在 `.env` 中设置 `EXTRA_NOTEBOOKS_DIRS=/app/extra-notebooks`。
-
-3. 构建并启动服务：
+构建并启动：
 
 ```bash
 docker compose up -d --build
 ```
 
-4. 浏览器访问 `http://localhost:8000`：
-   - 首次访问若未在 `.env` 中配置 `ADMIN_USERNAME` / `ADMIN_PASSWORD`，页面将引导创建管理员账号。
-   - 若需通过 Cloudflare Tunnel 暴露控制面本身，请在 `.env` 中填写 `CF_CONTROL_PLANE_TUNNEL_TOKEN`，然后使用 `tunnel` profile 启动：
+浏览器打开 `http://localhost:8000`。首次访问会引导你创建管理员账号（也可以在 `.env` 里用 `ADMIN_USERNAME` / `ADMIN_PASSWORD` 预先指定）。
+
+如果要通过 Cloudflare Tunnel 把控制面自身暴露到公网，在 `.env` 里填好 `CF_CONTROL_PLANE_TUNNEL_TOKEN`，然后：
 
 ```bash
 docker compose --profile tunnel up -d
 ```
 
----
+### 方式二：本地模拟模式
 
-### 方式二：本地模拟模式体验（`COLAB_PROVIDER=mock`）
-
-无需 Google 账号、无需 GPU 配额即可在本地完整体验多账户绑定、Drive 挂载授权交互、Auto-Wake 自动唤醒与 API 网关路由：
+不需要 Google 账号和 GPU，所有上游服务都由内置的模拟实现代替，适合先熟悉界面和接口。需要 Python 3.10+ 和 Node.js 20+。
 
 ```bash
 cd colab-web
-
-# 1. 创建 Python 虚拟环境并安装后端依赖
 python -m venv .venv
-# Windows PowerShell:
-.\.venv\Scripts\Activate.ps1
-# Linux / macOS:
-# source .venv/bin/activate
+source .venv/bin/activate          # Windows PowerShell: .\.venv\Scripts\Activate.ps1
 pip install -r backend/requirements.txt
 
-# 2. 构建前端静态资源（需 Node.js >= 20）
-cd frontend
-npm install
-npm run build
-cd ..
+cd frontend && npm install && npm run build && cd ..
 
-# 3. 以模拟模式启动后端服务
-# Windows PowerShell:
-$env:COLAB_PROVIDER="mock"
-# Linux / macOS:
-# export COLAB_PROVIDER=mock
 cd backend
-uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+COLAB_PROVIDER=mock uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-打开浏览器访问 `http://127.0.0.1:8000`，顶部状态栏将显示 `MOCK 模拟` 标识：
-- 在「Colab 账户」页面点击「添加 Colab 账户」，使用 OAuth 流程时输入任意授权码（例如 `mock-code-123`）即可秒级完成账户模拟接入。
-- 在「运行实例」中拉起带 Drive 挂载的实例，可在弹窗输入任意验证码体验完整挂载流转。
+Windows PowerShell 下把最后一行换成 `$env:COLAB_PROVIDER="mock"; uvicorn app.main:app --host 127.0.0.1 --port 8000`。
+
+打开 `http://127.0.0.1:8000`，顶部状态栏会显示 `MOCK 模拟`。此模式下：
+
+- 添加账户时，OAuth 授权码填任意字符串（例如 `mock-code-123`）即可。
+- Drive 授权弹窗里填任意验证码即可继续。
+- 网关的每个接口都会返回可用的模拟数据（对话回显、确定性的向量、一段测试音、占位图片），可以直接拿来联调客户端。
 
 ---
 
-## 内置部署笔记本
+## 五分钟上手流程
 
-`notebooks/` 目录下的笔记会被自动发现，卡片上会标出各自支持的能力：
-
-| 笔记本 | 部署内容 | 能力 | 建议 GPU |
-| --- | --- | --- | --- |
-| `Ollama_Multimodal_Station` | [Ollama](https://github.com/ollama/ollama) 模型库里的任意模型 | 对话 / 看图 / 工具调用 / 向量 / 语音 | L4 起 |
-| `Speaches_Audio_Station` | [Speaches](https://github.com/speaches-ai/speaches)：faster-whisper + Kokoro / Piper | 语音转文字 / 文字转语音 | T4 |
-| `Infinity_Embedding_Rerank_Station` | [Infinity](https://github.com/michaelfeil/infinity)：任意 Hugging Face 向量与重排模型 | 向量 / 重排 | T4 |
-| `Xinference_AllInOne_Station` | [Xinference](https://github.com/xorbitsai/inference)：自带模型库与 Web 管理界面 | 对话 / 向量 / 重排 / 生图 / 语音 / 视频 | A100 |
-| `Universal_App_Launcher` | 任意 GitHub 项目（填仓库地址 + 安装命令 + 启动命令 + 端口） | 取决于项目 | 按需 |
-| `hello_gpu_test` | 最小连通性测试服务 | — | T4 |
-
-ComfyUI / vLLM / llama.cpp 三个工作站笔记维护在独立仓库中，把它们所在目录填进 `EXTRA_NOTEBOOKS_DIRS` 即可一并出现（只扫描目录本身，不递归）。
-
-这几个工作站笔记有共同的约定：
-
-- **都装在独立虚拟环境里**（Ollama 是独立二进制），不改动 Colab 自带的 Python 环境。
-- **`API_KEY` 与 `PORT` 两个参数由控制面托管**：`API_KEY` 留空时自动填入本次实例的服务密钥，网关转发时使用同一把密钥；改了 `PORT` 网关也会跟着走。自己写的笔记只要暴露同名 `#@param` 字段就能享受同样的对接。
-- **无人值守**：由控制面拉起时不会弹任何交互输入；笔记里若调用了 `input()` / `getpass()` 会立即报错而不是卡住。
-- **也能手动跑**：直接在 Colab 网页里依次运行各单元格时，会自动生成 API Key 并开一个临时公网地址。
-
-这些 `.ipynb` 由 `templates/station/*.station.py` 生成（共用的辅助库与鉴权代理也在该目录）。修改源码后重新生成：
+1. **添加账户**：「Colab 账户」→「添加 Colab 账户」，按引导完成 Google 授权。
+2. **启动一个笔记**：「笔记模板」里点一张卡片，选账户和显卡，点启动。日志在「运行实例」里实时滚动，状态变为「运行中」即就绪。
+3. **建对话、签 Key**：「对话与路由」里新建对话，选刚才的账户和笔记；在「外部接入 API Key」页签签发一个 `cw_` 开头的 Key。
+4. **调用**：
 
 ```bash
-python templates/station/build_notebooks.py
+curl http://127.0.0.1:8000/gateway/v1/chat/completions \
+  -H "Authorization: Bearer cw_你的Key" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "default", "messages": [{"role": "user", "content": "你好"}]}'
 ```
 
-### 部署其他项目
+第 2 步可以跳过：只要对话开着「自动唤醒」，第 4 步的请求会自己把机器拉起来。
 
-没有专用笔记的项目用 `Universal_App_Launcher`：
+---
 
-| 参数 | 说明 |
+## 使用说明
+
+### 1. Colab 账户
+
+在「Colab 账户」页面添加，两种方式任选：
+
+**方式 A：OAuth 远程授权（推荐）**
+
+1. 点「添加 Colab 账户」，选「OAuth 远程授权登录」。
+2. 填账户备注名（如 `pro-plus-a`）、套餐等级（`free` / `pro` / `pro_plus` / `ultra`）和月度计算单元预算，生成授权链接。
+3. 在浏览器的**无痕窗口**（或独立的浏览器配置文件）里打开链接，登录目标 Google 账户并同意授权。多个账户就重复这一步，每次用新的无痕窗口。
+4. 把跳转页面上显示的授权码粘贴回 WebUI 提交。
+
+**方式 B：导入 ADC 凭证文件**
+
+如果本机已经执行过 `gcloud auth application-default login` 或 `colab auth login`，把生成的凭证文件内容粘贴到「导入 ADC JSON」页签：
+
+- Windows：`%APPDATA%\gcloud\application_default_credentials.json`
+- Linux / macOS：`~/.config/gcloud/application_default_credentials.json`
+
+文件里需要有 `refresh_token`、`client_id`、`client_secret`（或者是合法的服务账号 JSON）。
+
+添加后可以点「验证凭证」检查是否仍然有效。凭证用 `MASTER_KEY` 派生的密钥加密后存在本地 SQLite 里。
+
+### 2. 笔记模板与启动
+
+「笔记模板」页面列出所有被发现的笔记，卡片上标有服务类型、默认显卡、端口和能力标签。
+
+**启动一个笔记**
+
+点卡片进入配置面板：
+
+| 选项 | 说明 |
 | --- | --- |
-| `GIT_REPO_URL` / `GIT_REF` | 仓库地址与分支（留空则启动内置演示服务，可先验证链路） |
-| `APT_PACKAGES` / `SETUP_COMMANDS` | 系统包与安装命令（在仓库目录内执行，默认在独立虚拟环境中） |
-| `START_COMMAND` | 启动命令，`{PORT}` 会替换成应用应监听的端口，另有 `{API_KEY}`、`{APP_DIR}` |
-| `AUTH_MODE` | 应用自身没有鉴权时选「前置 API Key 鉴权代理」，对外端口只有带 Key 才能访问 |
+| Colab 账户 | 这台机器算在哪个账户头上 |
+| GPU 类型 | `H100` / `G4` / `A100` / `L4` / `T4` / `CPU` |
+| GPU 抢卡与防降级策略 | 「严格仅抢指定卡」：拿不到就失败，绝不降级。「候选卡轮询」：在不低于「最低显存安全下限」的显卡里依次尝试 |
+| 无空闲卡自动排队抢卡 | 所有候选卡都忙时，每隔几秒重试，直到拿到或超过最长排队时间 |
+| 挂载 Google Drive | 开启后启动过程中会要求授权；可指定用另一个账户的网盘 |
+| Cloudflare 固定子域名 | 填了就给这台机器分配 `<子域名>.<你的域名>`，见[第 9 节](#9-cloudflare-固定域名) |
+| 空闲自动停机 | 多少分钟没有请求后关机，填 `0` 关闭 |
+| 笔记参数 | 笔记里所有 `#@param` 字段，按单元格分组，可逐项覆写 |
+| 密钥 | 设为「自动注入」的密钥每次都会带上；其余的在这里按需勾选 |
 
-部署后通过 `/gateway/proxy/<实例名>/<应用路径>` 访问；应用若实现了 OpenAI 兼容路由，`/gateway/v1/*` 也可直接使用。
+启动后的参数会被记住，下次打开同一个笔记时自动填好（面板里可以一键恢复成笔记默认值）。常用的一组配置可以存成**预设**，对话也可以直接引用预设。
 
----
+**上传自己的笔记**
 
-## 多模态网关接口
+点页面右上角上传 `.ipynb` 文件即可，`#@param` 字段会被自动解析。服务类型、启动哪些单元格、语义动作等可以在 `templates/manifests.yaml` 里补充，见[第 12 节](#12-编写自己的工作站笔记)。
 
-为绑定了对应笔记的对话签发虚拟 Key（`cw_...`）后，Base URL 统一为 `http://<控制面地址>:8000/gateway/v1`：
+#### 外部笔记目录
 
-| 接口 | 用途 | 说明 |
+笔记从这些地方发现：仓库的 `notebooks/` 目录、上传目录，以及 `EXTRA_NOTEBOOKS_DIRS` 列出的目录（逗号分隔，只扫描目录本身，不递归）。
+
+如果 ComfyUI / vLLM / llama.cpp 笔记放在同级的 `my-colab` 仓库里：
+
+- 直接运行：`.env` 里写 `EXTRA_NOTEBOOKS_DIRS=/path/to/my-colab`
+- Docker：取消 `docker-compose.yml` 里 `../my-colab:/app/extra-notebooks:ro` 的注释，并在 `.env` 里写 `EXTRA_NOTEBOOKS_DIRS=/app/extra-notebooks`
+
+### 3. 运行实例
+
+「运行实例」页面列出每台机器的状态：
+
+| 状态 | 含义 |
+| --- | --- |
+| 排队抢卡中 | 没有空闲显卡，正在按间隔重试，可手动取消 |
+| 分配算力中 | 正在创建 Colab 会话 |
+| 待授权 Drive | 需要你打开授权链接并把验证码填回来 |
+| 拉起笔记服务 | 正在执行笔记的启动单元格 |
+| 运行中 | 服务已就绪，可以接受请求 |
+| 异常 | 启动失败，错误原因显示在卡片上 |
+| 已停止 | 已关机，不再消耗计算单元 |
+
+每台机器可以：
+
+- **看日志**：实时滚动，包括笔记输出和结构化事件。
+- **执行语义动作**：笔记在清单里声明的操作，不重启整台机器。例如 Ollama 的「追加拉取模型」、Speaches 的「追加下载语音模型」、vLLM 的「热切换模型」、各工作站的「查看状态」「查看日志」「停止服务」。
+- **采集 GPU 指标**：显存占用和利用率。
+- **停止**：关机并清理这台机器的隧道和 DNS 记录。
+
+页面上的计算单元消耗是按显卡费率（`templates/manifests.yaml` 里的 `cu_rates_per_hour`）估算的，仅供参考。
+
+### 4. 对话与 API Key
+
+一个**对话**把「哪个账户、哪个笔记、哪种显卡、什么参数」固定下来。之后无论从 WebUI 聊天还是外部程序调接口，流量都只会走到这个账户的机器上。
+
+**创建对话**（「对话与路由」→ 新建）：
+
+| 选项 | 说明 |
+| --- | --- |
+| Colab 账户、笔记、GPU | 绑定关系，创建后流量严格按此路由 |
+| 预设 | 可选，沿用某个预设的参数和密钥 |
+| 模型名 | 发给上游的默认模型名。留 `default` 表示用上游实际加载的第一个模型 |
+| 系统提示词 | 请求里没有系统消息时自动加上 |
+| 自动唤醒 | 机器停着时，收到请求自动开机 |
+
+对话详情里有三个页签：
+
+- **内置对话**：直接在页面里聊天，用来验证模型是否正常。
+- **外部接入 API Key**：签发、查看、吊销虚拟 Key（`cw_` 开头），并按这个对话所绑笔记的能力给出现成的调用示例。
+- **机器日志**：当前机器的实时日志。
+
+**自动唤醒的行为**
+
+- 机器停着：请求会触发开机，并最多等待 180 秒。大模型首次加载往往更久，超时会返回 504，稍后重试即可（机器仍在继续启动）。
+- 机器正在启动或排队抢卡：请求会等待这一次启动，不会再开第二台。
+- 对话需要挂载 Drive：无法无人值守授权，返回 409，需要先在 WebUI 里手动启动一次。
+- 关闭了自动唤醒：返回 503。
+
+### 5. 多模态网关
+
+所有接口的 Base URL 都是：
+
+```text
+http://<控制面地址>:8000/gateway/v1
+```
+
+**鉴权**：`Authorization: Bearer cw_...` 或 `x-api-key: cw_...`。Key 决定了路由到哪个对话、哪个账户。
+
+**响应头**：`X-Colab-Account`（账户名）、`X-Colab-Runtime`（实例名）、`X-Colab-Auto-Woke`（这次请求是否触发了开机）。
+
+#### 接口一览
+
+| 接口 | 用途 | 需要的能力 |
 | --- | --- | --- |
-| `GET /models` | 模型列表 | 实例运行时会列出上游实际加载的模型，并附带 `x_colab_capabilities` |
-| `POST /chat/completions` | OpenAI 对话 | 支持流式、看图（`image_url`）、工具调用 |
-| `POST /messages`、`/messages/count_tokens` | Anthropic 对话 | 支持流式；上游只有 OpenAI 接口时自动转译（含图片与工具调用） |
-| `POST /responses`、`/completions` | Responses API / 文本补全 | 原样转发 |
-| `POST /embeddings`、`/rerank`、`/score` | 向量 / 重排 / 打分 | `/rerank` 在上游没有 `/v1` 前缀时自动回退 |
-| `POST /audio/speech` | 文字转语音 | 返回音频字节流 |
-| `POST /audio/transcriptions`、`/audio/translations` | 语音转文字 / 翻译 | 表单上传 |
-| `POST /images/generations`、`/images/edits` | 生图 / 改图 | 绑定 ComfyUI 时走创作工坊工作流，其余服务原样转发 |
-| `POST /videos`、`GET /videos/{id}`、`GET /videos/{id}/content` | 异步视频 | OpenAI Videos 接口形态，底层是创作工坊的视频工作流 |
+| `GET /models` | 模型列表；机器运行时列出上游实际加载的模型，并附 `x_colab_capabilities` | — |
+| `POST /chat/completions` | OpenAI 对话，支持流式、看图、工具调用 | 对话 |
+| `POST /messages`、`/messages/count_tokens` | Anthropic 对话，支持流式 | 对话 |
+| `POST /responses`、`/completions` | Responses API、文本补全 | 对话 |
+| `POST /embeddings` | 文本向量 | 向量 |
+| `POST /rerank`、`/score` | 文档重排、相似度打分 | 重排 |
+| `POST /audio/speech` | 文字转语音，返回音频 | 文字转语音 |
+| `POST /audio/transcriptions`、`/audio/translations` | 语音转文字、翻译成英文 | 语音转文字 |
+| `POST /images/generations`、`/images/edits` | 生图、改图 | 生图 |
+| `POST /videos`、`GET /videos/{id}`、`GET /videos/{id}/content` | 异步视频 | 视频 |
+| `/gateway/proxy/{实例名}/...` | 原样反向代理到机器上的任意路径 | — |
 
-WebUI 的「语音生成」页面可以直接试用文字转语音：选择绑定了语音服务的对话，输入文字、挑选音色和格式，生成后在页面里试听和下载（音频只保留在当前页面，刷新即清空）。实例停着时会自动开机。
+调用所绑笔记不支持的接口时，上游会返回 404 之类的错误，网关原样透传。
 
-`model` 填 `default`（或不填）时，网关会换成对话里设置的模型名，或上游实际加载的第一个模型。上游返回的错误会原样透传（状态码与错误体不变）。
+**关于 `model` 参数**：填 `default`、不填，或填对话里设置的模型名时，网关会换成上游实际加载的模型。填上游认识的具体模型名则原样传递。
+
+**关于错误**：上游返回的错误（状态码和错误体）会原样透传，OpenAI / Anthropic 的 SDK 能正常解析。
+
+#### 对话
 
 ```bash
-# 文字转语音
+curl http://127.0.0.1:8000/gateway/v1/chat/completions \
+  -H "Authorization: Bearer cw_你的Key" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "default",
+    "stream": true,
+    "messages": [{"role": "user", "content": "用一句话介绍你自己"}]
+  }'
+```
+
+看图：把图片放进消息内容里（公网地址或 `data:` 开头的 Base64）。
+
+```json
+{
+  "model": "default",
+  "messages": [{
+    "role": "user",
+    "content": [
+      {"type": "text", "text": "这张图里有什么？"},
+      {"type": "image_url", "image_url": {"url": "https://example.com/cat.jpg"}}
+    ]
+  }]
+}
+```
+
+用 OpenAI 的 Python SDK：
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8000/gateway/v1", api_key="cw_你的Key")
+
+stream = client.chat.completions.create(
+    model="default",
+    messages=[{"role": "user", "content": "你好"}],
+    stream=True,
+)
+for chunk in stream:
+    print(chunk.choices[0].delta.content or "", end="")
+```
+
+#### 接入 VS Code（Cline / Roo Code）
+
+在扩展设置里选 **OpenAI Compatible**：
+
+- **Base URL**：`http://<控制面地址>:8000/gateway/v1`
+- **API Key**：`cw_` 开头的虚拟 Key
+- **Model ID**：对话里设置的模型名，或 `default`
+
+#### 接入 Claude Code
+
+网关提供 Anthropic Messages 协议（`/gateway/v1/messages`）。上游自己支持该协议时直接转发；只支持 OpenAI 协议时自动转译，图片和工具调用都会保留。
+
+```bash
+export ANTHROPIC_BASE_URL="http://127.0.0.1:8000/gateway"
+export ANTHROPIC_AUTH_TOKEN="cw_你的Key"
+export ANTHROPIC_MODEL="default"
+claude
+```
+
+Windows PowerShell 下用 `$env:ANTHROPIC_BASE_URL = "..."` 的写法。
+
+#### 向量与重排
+
+绑定 `Infinity_Embedding_Rerank_Station`（或其他带向量能力的笔记）。`model` 填启动时加载的模型 ID。
+
+```bash
+curl http://127.0.0.1:8000/gateway/v1/embeddings \
+  -H "Authorization: Bearer cw_你的Key" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "BAAI/bge-m3", "input": ["第一段文本", "第二段文本"]}'
+```
+
+```bash
+curl http://127.0.0.1:8000/gateway/v1/rerank \
+  -H "Authorization: Bearer cw_你的Key" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "BAAI/bge-reranker-v2-m3",
+    "query": "如何部署向量模型？",
+    "documents": ["文档一的内容", "文档二的内容"],
+    "top_n": 2
+  }'
+```
+
+#### 文字转语音
+
+绑定 `Speaches_Audio_Station`。返回的是音频文件本身。
+
+```bash
 curl http://127.0.0.1:8000/gateway/v1/audio/speech \
-  -H "Authorization: Bearer cw_your_virtual_key" \
+  -H "Authorization: Bearer cw_你的Key" \
   -H "Content-Type: application/json" \
   -d '{"model": "tts-1", "voice": "zf_xiaoxiao", "input": "你好，这是一段测试语音。"}' \
   --output speech.mp3
-
-# 向量
-curl http://127.0.0.1:8000/gateway/v1/embeddings \
-  -H "Authorization: Bearer cw_your_virtual_key" \
-  -H "Content-Type: application/json" \
-  -d '{"model": "BAAI/bge-m3", "input": ["第一段文本", "第二段文本"]}'
-
-# 异步视频：提交 -> 轮询 -> 下载
-curl http://127.0.0.1:8000/gateway/v1/videos \
-  -H "Authorization: Bearer cw_your_virtual_key" \
-  -H "Content-Type: application/json" \
-  -d '{"model": "wan22-t2v-14b", "prompt": "纸船顺着雨后的街道漂流", "seconds": "5"}'
 ```
 
-> 生图 / 视频接口依赖创作工坊里的工作流，节点图的来源见下一节。
+| 参数 | 说明 |
+| --- | --- |
+| `model` | `tts-1`（Speaches 里指向 Kokoro），或具体的模型 ID |
+| `voice` | 音色。**音色决定朗读语言**：中文用 `zf_xiaoxiao`、`zf_xiaobei`、`zf_xiaoni`、`zf_xiaoyi`（女声）或 `zm_yunxi`、`zm_yunjian`、`zm_yunxia`、`zm_yunyang`（男声）；英文用 `af_heart`、`am_michael` 等 |
+| `response_format` | `mp3`（默认）、`wav`、`flac`、`pcm` |
+| `speed` | 语速，0.5 到 2.0 |
 
-### 创作工坊工作流在真实 ComfyUI 上怎么跑
+```python
+with client.audio.speech.with_streaming_response.create(
+    model="tts-1", voice="zf_xiaoxiao", input="你好，这是一段测试语音。"
+) as response:
+    response.stream_to_file("speech.mp3")
+```
 
-创作工坊的内置工作流只保存参数预设，本身不带节点图。任务派发到真实 ComfyUI 时，按以下顺序取得可执行的节点图：
+#### 语音转文字
 
-1. **工作流自带的节点图**：在「工作流」页点「导入节点图」，粘贴 ComfyUI 编辑器「保存」的 JSON 或「导出 (API)」的 JSON，两种都可以。
+以表单上传音频文件。
+
+```bash
+curl http://127.0.0.1:8000/gateway/v1/audio/transcriptions \
+  -H "Authorization: Bearer cw_你的Key" \
+  -F "model=whisper-1" \
+  -F "file=@recording.wav"
+```
+
+`whisper-1` 在 Speaches 里指向 `Systran/faster-whisper-large-v3`。加 `-F "response_format=text"` 直接得到纯文本；翻译成英文用 `/audio/translations`。
+
+#### 生图
+
+```bash
+curl http://127.0.0.1:8000/gateway/v1/images/generations \
+  -H "Authorization: Bearer cw_你的Key" \
+  -H "Content-Type: application/json" \
+  -d '{"prompt": "雨夜霓虹街头的一只猫", "size": "1024x1024"}'
+```
+
+- 对话绑定的是 **ComfyUI**：走创作工坊的工作流，请求会等到出图（默认最多 300 秒）。可以加一个 `comfy` 对象细调：
+
+  ```json
+  {
+    "prompt": "雨夜霓虹街头的一只猫",
+    "size": "1024x1024",
+    "response_format": "b64_json",
+    "comfy": {
+      "workflow_id": "moss-image-sft",
+      "negative_prompt": "模糊, 水印",
+      "steps": 30,
+      "seed": 42,
+      "wait_seconds": 600
+    }
+  }
+  ```
+
+  返回里的 `url` 是带签名的下载链接，一小时内有效，不需要再带 Key。超时仍未出图时 `data` 为空，`x_studio_task_id` 是任务编号，可以稍后在创作工坊里查看。
+
+- 对话绑定的是**其他服务**（如 Xinference）：请求原样转发给它自己的 `/v1/images/generations`。
+
+#### 视频（异步）
+
+接口形态与 OpenAI 的 Videos API 一致，底层是创作工坊的视频工作流。
+
+```bash
+# 1. 提交任务，返回里的 id 形如 video_xxxxxxxx
+curl http://127.0.0.1:8000/gateway/v1/videos \
+  -H "Authorization: Bearer cw_你的Key" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "wan22-t2v-14b", "prompt": "纸船顺着雨后的街道漂流", "seconds": "5", "size": "1280x720"}'
+
+# 2. 查询进度，直到 status 为 completed（失败时为 failed，error 里有原因）
+curl http://127.0.0.1:8000/gateway/v1/videos/video_xxxxxxxx \
+  -H "Authorization: Bearer cw_你的Key"
+
+# 3. 下载成片
+curl http://127.0.0.1:8000/gateway/v1/videos/video_xxxxxxxx/content \
+  -H "Authorization: Bearer cw_你的Key" --output video.mp4
+```
+
+| 参数 | 说明 |
+| --- | --- |
+| `model` | 创作工坊里视频工作流的标识（见[第 7 节](#7-创作工坊与图库)的表）。填不认识的名字会回落到默认的 `wan22-t2v-14b` |
+| `prompt` | 必填 |
+| `seconds` | 时长，按工作流的帧率换算成帧数 |
+| `size` | 如 `1280x720` |
+| `input_reference` | 参考图。用表单（`multipart/form-data`）提交时作为文件字段上传 |
+| `comfy` | 可选：`fps`、`frames`、`steps`、`cfg`、`seed`、`negative_prompt`、`workflow_id` |
+
+`GET /videos` 列出当前账户的视频任务，`DELETE /videos/{id}` 取消未完成的任务。一个账户的 Key 看不到其他账户的任务。
+
+#### 反向代理
+
+需要访问机器上网关没有专门封装的路径时：
+
+```bash
+curl http://127.0.0.1:8000/gateway/proxy/<实例名>/api/tags \
+  -H "Authorization: Bearer cw_你的Key"
+```
+
+实例名在「运行实例」页面和响应头 `X-Colab-Runtime` 里。Key 只能访问自己账户的机器；响应是流式转发的，调用方的 Key 不会被传给上游。浏览器里没法加请求头时，可以用 `?token=cw_...`。
+
+### 6. 语音生成页面
+
+不想写代码时，直接用左侧导航的「语音生成」：
+
+1. 先在「对话与路由」里建一个绑定了语音服务笔记的对话（如 `Speaches_Audio_Station`）。页面只列出带「文字转语音」能力的对话。
+2. 输入要朗读的文字（最多 2 万字）。
+3. 选音色：可以按语言筛选，从列表选或直接输入。机器没开机时列出的是 Speaches 自带的音色，开机后会换成实际安装的。文字里有中文而音色不是中文音色时，页面会提示并提供一键切换。
+4. 选音频格式和语速，点「生成语音」。机器停着时会自动开机，页面会提示需要等几分钟。
+5. 结果出现在右侧，可以试听、下载、删除。
+
+音频只保存在当前页面里，最多 20 条，刷新后清空，需要的请及时下载。
+
+### 7. 创作工坊与图库
+
+「创作工坊与图库」有四个页签：
+
+- **创作台**：选工作流，填提示词和参数，提交任务。可以指定项目、参考图、蒙版、LoRA。参数会按引擎的硬性要求自动对齐（例如 MiniMax H3 的分辨率取 32 的倍数、帧数取 `5+17k`），对齐情况记录在任务里。
+- **快照队列**：每个任务在提交时就把参数冻结下来，之后改工作流不影响已提交的任务。没有运行中的 ComfyUI 时任务保留在队列里，开机后点「派发执行」。
+- **离线图库**：浏览、收藏、归档到项目、打包下载（附带每个作品的参数 JSON）。不开机也能用。
+- **工作流库**：内置预设和你导入的工作流。
+
+另外还有几个辅助工具：把一大段分镜文本或 WebUI 参数文本批量解析成多个任务的**分镜解析器**、**MOSS 排版器**、**蒙版编辑器**。
+
+#### 工作流在真实 ComfyUI 上怎么跑
+
+内置工作流只保存参数预设，本身不带节点图。任务派发到真实 ComfyUI 时，按以下顺序取得可执行的节点图：
+
+1. **工作流自带的节点图**：在「工作流库」里点某个工作流的「导入节点图」，粘贴 ComfyUI 编辑器「保存」的 JSON，或「导出 (API)」的 JSON，两种都可以。
 2. **ComfyUI 机器上的同引擎工作流文件**：视频工作站笔记会把官方模板同步到 ComfyUI 的工作流目录，内置工作流按文件名自动匹配：
 
 | 内置工作流 | 匹配的工作流文件 |
@@ -195,124 +525,243 @@ curl http://127.0.0.1:8000/gateway/v1/videos \
 | `minimax-h3-ref2va` | `11_MiniMaxH3_R2V_Reference.json` |
 | `minimax-h3-2k-regen` | `12_MiniMaxH3_OpenRegenerate2K_IC.json` |
 
-`moss-image-sft`、`sdxl-inpaint`、`seedvr2-upscale` 没有对应的官方模板，需要自行导入节点图后才能在真实 ComfyUI 上运行。
+`moss-image-sft`、`sdxl-inpaint`、`seedvr2-upscale` 没有对应的官方模板，需要先导入节点图才能在真实 ComfyUI 上运行。「工作流库」里每张卡片都会标明它的节点图来源。
 
-编辑器格式的工作流（含子图、旁路 / 静音节点）会在派发时按那台 ComfyUI 的节点定义（`/object_info`）转换成可执行格式，然后自动填入任务参数：
+编辑器格式的工作流（包括子图、旁路和静音节点）会在派发时按那台 ComfyUI 的节点定义转换成可执行格式，然后自动填入任务参数：
 
-- **提示词 / 反向提示词**：按节点连到采样器的 `positive` / `negative` 输入来识别，不依赖节点标题。
-- **种子、宽高、帧数**：写到对应节点；若该输入由常量节点提供则改常量，由分辨率选择器或数学节点算出的则直接替换为指定值。
-- **步数**：只在是固定值时覆盖；由工作流内部开关或分段逻辑决定的步数不会被改动（需要时用 `node_overrides` 指定，如 `{"128:117.value": 6}`，子图内节点的编号形如 `子图实例:节点`）。
-- **参考图 / 参考视频**：任务带的参考素材会上传到 ComfyUI，并按顺序接到工作流里的 `LoadImage` / `LoadVideo` 节点。
+| 参数 | 填入方式 |
+| --- | --- |
+| 提示词、反向提示词 | 按节点连到采样器的 `positive` / `negative` 输入来识别，不依赖节点标题 |
+| 种子、宽高、帧数 | 写到对应节点。输入由常量节点提供时改常量；由分辨率选择器或数学节点算出时，直接替换为指定值 |
+| 步数 | 只在是固定值时覆盖。由工作流内部开关或分段逻辑决定的步数不会被改动 |
+| 参考图、参考视频 | 上传到 ComfyUI，并按顺序接到工作流里的 `LoadImage` / `LoadVideo` 节点 |
 
-ComfyUI 校验不通过时（缺模型文件、缺节点等），任务的错误信息会指出具体节点和原因。
+需要改其他节点时用 `node_overrides`，键是「节点编号.输入名」，子图里的节点编号形如 `子图实例:节点`：
 
----
+```json
+{"node_overrides": {"128:129.value": true, "128:117.value": 6}}
+```
 
-## 获取与配置 Google Colab 多账户
+ComfyUI 校验不通过时（缺模型文件、缺节点包等），任务的错误信息会指出具体节点和原因。
 
-进入 WebUI 的 **「Colab 账户」** 页面，支持两种方式添加多个相互隔离的 Google 账户：
+### 8. 部署任意 GitHub 项目
 
-### 方式 A：OAuth 远程授权码（推荐，浏览器无痕窗口即可多号登录）
+没有专用笔记的项目用 `Universal_App_Launcher`。在「笔记模板」里点它，填这些参数：
 
-1. 点击 **「添加 Colab 账户」** -> 选择 **「OAuth 远程授权登录」**。
-2. 填写账户备注名（如 `pro-plus-a`）、套餐等级（`free` / `pro` / `pro_plus` / `ultra`）与月度 CU 预算，点击生成授权链接。
-3. **在浏览器无痕/隐私窗口**（或独立的 Chrome Profile）中打开生成的 Google OAuth 链接，登录目标 Google 账户并同意授权。
-4. 页面跳转至 Google Cloud SDK 授权码页面后，复制返回的 `authorization code` 粘贴回 WebUI 并提交。
-5. 后端将自动向 Google Token Endpoint 换取离线 `refresh_token`，使用 `MASTER_KEY` 加密落库，并在「验证凭证」时自动刷新检验有效性。
+| 参数 | 说明 |
+| --- | --- |
+| `GIT_REPO_URL`、`GIT_REF` | 仓库地址和分支 / 标签。留空会启动一个内置的演示服务，可以先验证整条链路 |
+| `USE_ISOLATED_VENV`、`PYTHON_VERSION` | 默认在独立虚拟环境里安装，不影响 Colab 自带环境 |
+| `APT_PACKAGES` | 需要的系统包，空格分隔，如 `ffmpeg espeak-ng` |
+| `SETUP_COMMANDS` | 安装命令，在仓库目录内执行，多条用 `&&` 连接。虚拟环境里装包写 `uv pip install ...` |
+| `START_COMMAND` | 启动命令。`{PORT}` 会被替换成应用应监听的端口，另有 `{API_KEY}`、`{APP_DIR}` |
+| `HEALTH_PATH` | 应用就绪后应返回 200 的路径 |
+| `EXTRA_ENV` | 额外环境变量，`KEY=VALUE` 用 `;` 分隔 |
+| `AUTH_MODE` | 应用自己没有鉴权时选「前置 API Key 鉴权代理」；应用自带鉴权时选另一项，并在启动命令里用 `{API_KEY}` |
 
-### 方式 B：导入本地 ADC JSON（`application_default_credentials.json`）
+一个典型的填法（以一个带 `requirements.txt` 的 Web 服务为例）：
 
-如果你已在本地通过 `gcloud auth application-default login` 或 `colab auth login` 生成了 ADC 凭证文件：
+```text
+GIT_REPO_URL   = https://github.com/<owner>/<repo>.git
+SETUP_COMMANDS = uv pip install -r requirements.txt
+START_COMMAND  = python app.py --host 127.0.0.1 --port {PORT}
+HEALTH_PATH    = /
+```
 
-- Windows 默认路径：`%APPDATA%\gcloud\application_default_credentials.json`
-- Linux / macOS 默认路径：`~/.config/gcloud/application_default_credentials.json`
+部署后的访问方式：
 
-在 **「导入 ADC JSON」** 标签页中直接粘贴该 JSON 内容（需包含 `refresh_token`、`client_id`、`client_secret`，或合法的 `service_account` JSON），提交后系统会校验格式并加密存储。
+- 任意路径：`/gateway/proxy/<实例名>/<应用路径>`
+- 应用实现了 OpenAI 兼容路由时，`/gateway/v1/*` 也可以直接用
+- 用浏览器打开带鉴权代理的网页界面：访问 `http://<地址>/?cw_token=<API Key>` 一次，之后凭 Cookie 访问
 
----
+改了代码或启动命令后，在「运行实例」里用「更新代码并重装依赖」「重启应用」动作即可，不用重开整台机器。
 
-## 申请最小权限 Cloudflare API Token
+### 9. Cloudflare 固定域名
 
-如需让每个 GPU 实例自动获得稳定的 HTTPS 固定子域名（如 `vllm.yourdomain.com`、`comfy.yourdomain.com`），请按以下步骤申请**最小权限** Token：
+让每台机器自动获得一个稳定的 HTTPS 子域名（如 `vllm.yourdomain.com`）。
 
-1. 登录 [Cloudflare Dashboard](https://dash.cloudflare.com/) -> 右上角头像 -> **My Profile（我的个人资料）** -> **API Tokens** -> **Create Token（创建令牌）**。
-2. 选择底部 **Create Custom Token（创建自定义令牌）**。
-3. 在 **Permissions（权限）** 中仅添加以下两项：
+**申请最小权限的 API Token**
+
+1. 登录 [Cloudflare Dashboard](https://dash.cloudflare.com/)，右上角头像 → **My Profile** → **API Tokens** → **Create Token** → **Create Custom Token**。
+2. 权限只加两项：
    - **Account** | **Cloudflare Tunnel** | **Edit**
    - **Zone** | **DNS** | **Edit**
-4. 在 **Account Resources** 与 **Zone Resources** 中分别限定为目标账号与目标根域名（最小权限原则）。
-5. 创建后复制生成的 API Token，并记录：
-   - **Account ID**：进入任意域名的 Overview 页面，右侧边栏可见。
-   - **Zone ID**：同一 Overview 页面右侧边栏可见。
-   - **Base Domain**：托管在 Cloudflare 的根域名（如 `example.com`）。
-6. 将以上信息填入 WebUI 的 **「Cloudflare 域名」** 页面（或写入 `.env`），点击 **「测试连接」** 验证 Token、Zone 与 Tunnel 列表读写均通过。
+3. 把 **Account Resources** 和 **Zone Resources** 限定到目标账号和目标域名。
+4. 记下 Token，以及域名 Overview 页面右侧的 **Account ID** 和 **Zone ID**。
 
-### 两种公网接入模式说明
+**配置**
 
-| 模式 | 说明 | 适用场景 |
+把 Token、Account ID、Zone ID 和根域名填到「Cloudflare 域名」页面（或写进 `.env`），点「测试连接」确认 Token、Zone 和隧道列表都能读写。
+
+**使用**
+
+启动笔记或创建对话时填「Cloudflare 固定子域名」。系统会创建命名隧道、配置入口规则、写入 CNAME 记录；机器停止后自动清理隧道和记录。
+
+| 接入模式 | 说明 | 适用场景 |
 | --- | --- | --- |
-| `direct_tunnel`（推荐） | 为实例创建独立 Named Tunnel，并将 `CLOUDFLARED_TUNNEL_TOKEN` 注入 Colab 运行时内部直接拉起隧道，流量不经控制面中转 | ComfyUI 大图/视频流、高吞吐 LLM 推理、自建低配 VPS 控制面 |
-| `control_plane_proxy` | 控制面通过 `colab ssh` 建立本地端口转发，再由控制面或隧道反代至公网 | 希望由控制面集中转发或调试本地上游端口 |
+| `direct_tunnel`（推荐） | 隧道直接在 Colab 机器里运行，流量不经过控制面 | 大图 / 视频流、高吞吐推理、控制面带宽有限 |
+| `control_plane_proxy` | 控制面通过 SSH 端口转发连到机器，再由控制面对外暴露 | 希望集中转发，或需要调试本地上游端口 |
+
+不配置 Cloudflare 也能用：网关通过 SSH 端口转发访问机器，只是机器没有自己的公网地址。
+
+### 10. 密钥与配置库
+
+「密钥与配置库」页面：
+
+- **密钥库**：保存 `HF_TOKEN`、`NGROK_AUTHTOKEN`、`CIVITAI_API_KEY` 或任意自定义密钥，加密存储。勾选「启动机器时默认自动注入」后，每次启动都会作为环境变量注入，不用再手动填。
+- **加密备份**：用你设定的口令把账户凭据、Cloudflare 配置、密钥库、预设、对话绑定打包导出成一个文件；在另一台机器上用同一口令导入，可选「合并」或「覆盖」。
+- **导出 `.env` 片段**：生成可直接放进 Docker 部署的环境变量片段。
+- **AI / MCP 接入**：签发 Agent 控制密钥，见下一节。
+
+已签发的虚拟 Key 和已保存的密钥都可以随时解密查看原文。
+
+### 11. AI Agent 与 MCP 接入
+
+让 Claude Code、Cursor 之类的 AI 助手直接操作这个控制台。
+
+1. 在「密钥与配置库」的「AI / MCP 接入」里签发一个 Agent 控制密钥（`cwa_` 开头），勾选需要的权限：
+
+   | 权限 | 允许的操作 |
+   | --- | --- |
+   | `read` | 查看账户、笔记、实例状态和日志 |
+   | `control` | 开关机、执行语义动作、在对话里聊天 |
+   | `exec` | 在机器上执行任意 Python 代码或单个单元格 |
+   | `comfyui` | 改参提交 ComfyUI 工作流、提交创作工坊任务 |
+
+2. 接入。Claude Code：
+
+   ```bash
+   claude mcp add --transport http colab-web http://127.0.0.1:8000/mcp --header "Authorization: Bearer cwa_你的密钥"
+   ```
+
+   其他支持 MCP 的客户端，在配置里加：
+
+   ```json
+   {
+     "mcpServers": {
+       "colab-web": {
+         "url": "http://127.0.0.1:8000/mcp",
+         "headers": {"Authorization": "Bearer cwa_你的密钥"}
+       }
+     }
+   }
+   ```
+
+3. 之后就可以用自然语言让助手「用 pro-plus-a 账户在 H100 上启动 vLLM」「给正在运行的 Ollama 追加拉取一个模型」「把这段分镜拆成任务提交到创作工坊」。
+
+MCP Server 提供 25 个工具，分三组：
+
+- **机器与笔记**：`colab_list_accounts`、`colab_list_notebooks`、`colab_get_notebook_schema`、`colab_list_presets`、`colab_launch_notebook`、`colab_list_runtimes`、`colab_get_runtime_status`、`colab_get_runtime_logs`、`colab_submit_drive_code`、`colab_stop_runtime`、`colab_exec_action`、`colab_exec_cells`、`colab_exec_code`、`colab_list_conversations`、`colab_chat_conversation`
+- **ComfyUI**：`comfyui_list_workflows`、`comfyui_queue_workflow`、`comfyui_get_result`、`comfyui_interrupt`
+- **创作工坊**：`studio_list_workflows`、`studio_list_projects`、`studio_list_gallery`、`studio_list_tasks`、`studio_parse_prompts`、`studio_submit_task`
+
+不支持 MCP 的程序可以用同一个密钥调用 `/api/agent/*` 下的 REST 接口。仓库根目录的 `SKILL.md` 是给 AI 助手读的操作手册。
+
+### 12. 编写自己的工作站笔记
+
+任何 `.ipynb` 都能上传使用。想让它和控制面配合得更好，遵循这几条约定：
+
+- **`API_KEY` 和 `PORT` 表单字段由控制面托管**。笔记里暴露这两个 `#@param` 字段：`API_KEY` 留空时会被填入这台机器的服务密钥，网关转发时用的是同一把；`PORT` 改了网关也会跟着走。
+- **不要等待交互输入**。无人值守运行时调用 `input()` 或 `getpass()` 会立即报错。需要的值走表单参数，或者放进密钥库以环境变量注入。
+- **服务监听 `127.0.0.1`**。公网入口由控制面的隧道或端口转发负责。服务自己没有鉴权时，在它前面加一层鉴权，不要直接暴露。
+- **可用的环境变量**：`COLAB_WEB_MANAGED=1`（表示由控制面拉起）、`API_KEY`、`COLAB_WEB_PORT`、`COLAB_WEB_SESSION`，以及密钥库里注入的密钥。
+- **上报事件**（可选）：打印一行 `@@COLAB_WEB_EVENT:{"event": "...", "data": {...}}`，会出现在机器的事件流里。
+
+在 `templates/manifests.yaml` 里给笔记登记元信息：
+
+```yaml
+notebooks:
+  My_Station.ipynb:
+    title: "我的工作站"
+    description: "一句话说明"
+    default_gpu: T4
+    default_port: 8000
+    service_type: generic
+    capabilities: [chat, embeddings]   # 决定界面上的能力标签和示例
+    health_path: /health
+    requires_drive: false
+    startup_cells: [1, 2, 3]           # 启动时执行哪些单元格（从 0 数）
+    actions:                           # 不重启机器就能执行的操作
+      - name: view_logs
+        label: "查看服务日志"
+        cells: [5]
+        default_params:
+          ACTION: "查看最近 60 行日志"
+        exposed_params: []
+```
+
+能力标签可用的值：`chat`、`vision`、`tools`、`completions`、`anthropic`、`responses`、`embeddings`、`rerank`、`stt`、`tts`、`image`、`video`。
+
+**仓库内置的工作站笔记是生成出来的。** 源码在 `templates/station/*.station.py`，共用的辅助库（`cw_station.py`）和 API Key 鉴权代理（`colab_web_auth_proxy.py`）也在那里，生成时会原样嵌进每个笔记的第一个单元格，所以笔记可以脱离控制面在 Colab 网页里手动运行。修改源码后重新生成：
+
+```bash
+python templates/station/build_notebooks.py
+```
+
+加 `--check` 只检查 `notebooks/` 是否与源码一致，不写文件。
 
 ---
 
-## 对接 VS Code（Cline / Roo Code）与 Claude Code
+## 配置项
 
-在 WebUI **「对话与路由」** 页面创建一个绑定好目标 Colab 账户与 LLM 笔记（如 `vLLM_H100_Coding_Station.ipynb` 或 `LlamaCPP_H100_GGUF_Station.ipynb`）的对话，切换到 **「外部接入 API Key」** 标签页签发一个虚拟 API Key（形如 `cw_xxxxxxxx...`）。
+通过环境变量或 `.env` 设置。Cloudflare 相关的几项也可以在 WebUI 里配置。
 
-> 提示：只要请求携带该 Key，网关就会**严格路由至该对话绑定的 Colab 账户实例**；若开启了 `Auto-Wake`，实例处于停机状态时也会自动拉起。两种协议都支持 `stream: true` 流式输出。
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `MASTER_KEY` | 自动生成到 `data/.master_key` | 加密凭证、签发登录令牌的主密钥。生产环境请手动固定 |
+| `ADMIN_USERNAME`、`ADMIN_PASSWORD` | 空 | 首次启动时自动创建的管理员。留空则在页面上引导创建 |
+| `COLAB_PROVIDER` | `real` | `real` 调用真实的 `google-colab-cli`；`mock` 为本地模拟 |
+| `EXTRA_NOTEBOOKS_DIRS` | 空 | 额外的笔记目录，逗号分隔，不递归 |
+| `DEFAULT_IDLE_TIMEOUT_MINUTES` | `25` | 默认的空闲停机时间，`0` 表示不自动停机 |
+| `RUNTIME_BOOT_TIMEOUT_SECONDS` | `900` | 等待机器启动的最长时间 |
+| `GATEWAY_UPSTREAM_TIMEOUT_SECONDS` | `600` | 网关等待上游响应的最长时间 |
+| `GATEWAY_IMAGE_WAIT_SECONDS` | `300` | 生图接口同步等待 ComfyUI 出图的最长时间 |
+| `WATCHDOG_INTERVAL_SECONDS` | `30` | 空闲检查的间隔 |
+| `JWT_EXPIRE_HOURS` | `168` | 管理员登录的有效期 |
+| `CORS_ORIGINS` | `*` | 允许跨域访问的来源，逗号分隔 |
+| `DATA_DIR` | `./data` | 数据库、上传文件、图库文件的存放目录 |
+| `HOST`、`PORT`、`LOG_LEVEL` | `0.0.0.0`、`8000`、`INFO` | 服务监听与日志 |
+| `CF_API_TOKEN`、`CF_ACCOUNT_ID`、`CF_ZONE_ID`、`CF_BASE_DOMAIN` | 空 | Cloudflare 的初始配置 |
+| `CF_DEFAULT_MODE` | `direct_tunnel` | 默认的公网接入模式 |
+| `CF_CONTROL_PLANE_TUNNEL_TOKEN` | 空 | 暴露控制面自身用的隧道令牌（配合 `--profile tunnel`） |
 
-### 对接 VS Code（Cline / Roo Code）
+请妥善保管 `data/` 目录和 `.env` 文件，不要提交到代码仓库。
 
-在扩展设置中选择 **OpenAI Compatible** 提供商：
+---
 
-- **Base URL**：`http://<你的控制面地址>:8000/gateway/v1`（若绑定了域名则为 `https://colab.yourdomain.com/gateway/v1`）
-- **API Key**：填写刚创建的虚拟 Key（`cw_...`）
-- **Model ID**：填写对话绑定的模型名称，或点击获取 `/gateway/v1/models` 列表自动发现
-
-快速 `curl` 验证：
-
-```bash
-curl http://127.0.0.1:8000/gateway/v1/chat/completions \
-  -H "Authorization: Bearer cw_your_virtual_key" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "default",
-    "messages": [{"role": "user", "content": "Hello from Cline!"}]
-  }'
-```
-
-### 对接 Claude Code
-
-Colab Web 内置 Anthropic Messages 协议兼容端点（`/gateway/v1/messages`），直接配置环境变量即可使用：
-
-```bash
-# Linux / macOS
-export ANTHROPIC_BASE_URL="http://127.0.0.1:8000/gateway"
-export ANTHROPIC_API_KEY="cw_your_virtual_key"
-claude
-```
-
-```powershell
-# Windows PowerShell
-$env:ANTHROPIC_BASE_URL = "http://127.0.0.1:8000/gateway"
-$env:ANTHROPIC_API_KEY = "cw_your_virtual_key"
-claude
-```
-
-快速 `curl` 验证 Anthropic 协议端点：
+## 开发与测试
 
 ```bash
-curl http://127.0.0.1:8000/gateway/v1/messages \
-  -H "x-api-key: cw_your_virtual_key" \
-  -H "anthropic-version: 2023-06-01" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "default",
-    "max_tokens": 512,
-    "messages": [{"role": "user", "content": "你好，请介绍一下当前绑定的 GPU 节点"}]
-  }'
+# 后端（改动自动重载）
+cd backend
+COLAB_PROVIDER=mock uvicorn app.main:app --reload --port 8000
+
+# 前端开发服务器（接口会代理到 8000 端口）
+cd frontend
+npm run dev
 ```
+
+运行测试前先构建一次前端（有一项用例会检查静态资源）：
+
+```bash
+cd frontend && npm run build
+cd ../backend && python -m pytest
+```
+
+测试覆盖：模拟模式下的全链路、针对真实 HTTP 上游的网关转发（流式、音频、表单上传、错误透传、协议转译）、工作流格式转换、鉴权代理，以及通用启动器笔记在本机的端到端执行。
+
+涉及 ComfyUI / vLLM / llama.cpp 笔记的用例会在同级的 `my-colab` 目录或 `COLAB_WEB_TEST_NOTEBOOKS_DIR` 指向的目录里寻找这些笔记，找不到时自动跳过。
+
+---
+
+## 已知限制
+
+- Ollama、Speaches、Infinity、Xinference 四个工作站笔记的安装和启动命令按各项目的官方文档编写，已通过本机流程和模拟测试，但尚未在真实的 Colab GPU 上逐一验证。
+- 创作工坊在真实 ComfyUI 上运行时，蒙版还不会上传；`moss-image-sft`、`sdxl-inpaint`、`seedvr2-upscale` 需要自行导入节点图。
+- 编辑器格式工作流的转换依赖那台 ComfyUI 的节点定义。使用了特殊自定义控件的节点可能需要改用「导出 (API)」的 JSON。
+- 自动唤醒最多等待 180 秒。大模型首次加载超过这个时间时请求会超时，机器继续启动，重试即可。
+- 语音生成页面的音频只保存在浏览器当前页面里。
+- 计算单元消耗是按费率表估算的，以 Google 的实际计费为准。
 
 ---
 
@@ -320,47 +769,33 @@ curl http://127.0.0.1:8000/gateway/v1/messages \
 
 ```text
 colab-web/
-├── Dockerfile                  # 多阶段生产镜像（Node 20 构建前端 + Python 3.12 + cloudflared）
-├── docker-compose.yml          # 主服务 + 可选 cloudflared 控制面隧道（tunnel profile）
-├── .env.example                # 环境变量配置模板
-├── .gitignore                  # 忽略敏感配置、运行数据与构建产物
-├── LICENSE                     # GNU AGPL-3.0 开源协议
-├── README.md                   # 项目文档
-├── notebooks/                  # 内置部署笔记本（Ollama / Speaches / Infinity / Xinference / 通用启动器 / 连通性测试）
+├── Dockerfile                  # 多阶段镜像：构建前端 + Python 后端 + cloudflared
+├── docker-compose.yml          # 主服务，以及可选的控制面隧道（tunnel profile）
+├── .env.example                # 环境变量模板
+├── SKILL.md                    # 给 AI 助手读的操作手册
+├── notebooks/                  # 内置部署笔记本（由 templates/station 生成）
 ├── templates/
-│   ├── manifests.yaml          # 笔记本元信息、能力标签、启动单元索引、动作、端口与 GPU CU 费率表
-│   └── station/                # 工作站笔记的源码、共用辅助库、API Key 鉴权代理与生成脚本
-├── frontend/                   # React + TypeScript + Vite + Tailwind 控制面前端源码
+│   ├── manifests.yaml          # 笔记元信息、能力标签、启动单元、动作、显卡费率
+│   └── station/                # 工作站笔记源码、共用辅助库、鉴权代理、生成脚本
+├── frontend/                   # React + TypeScript + Vite + Tailwind
 └── backend/
-    ├── pyproject.toml          # 项目与 pytest 配置
-    ├── requirements.txt        # Python 依赖清单
+    ├── requirements.txt
     ├── app/
-    │   ├── main.py             # FastAPI 应用入口、生命周期管理与 SPA 静态托管
-    │   ├── config.py           # Pydantic Settings 配置与路径解析
-    │   ├── db.py               # SQLAlchemy 异步 SQLite 引擎与会话工厂
-    │   ├── models.py           # ORM 数据模型（账户、实例、预设、对话、虚拟 Key、Cloudflare）
-    │   ├── schemas.py          # 请求/响应 Pydantic 模型
-    │   ├── security.py         # PBKDF2 密码哈希、Fernet 凭证加解密、JWT 与虚拟 Key 生成
-    │   ├── deps.py             # Bearer/Query JWT 认证依赖
-    │   ├── routers/            # REST/WebSocket/Gateway 路由（auth/accounts/notebooks/cloudflare/runtimes/conversations/gateway）
-    │   └── services/           # 核心业务服务（oauth/notebook_engine/cloudflare/colab_provider/orchestrator/gateway）
-    └── tests/                  # Pytest 异步自动化测试套件（Mock 模式全链路 + 真实上游转发）
+    │   ├── main.py             # 应用入口与静态资源托管
+    │   ├── config.py           # 配置项
+    │   ├── models.py           # 数据模型
+    │   ├── schemas.py          # 请求与响应结构
+    │   ├── security.py         # 密码哈希、凭证加解密、令牌与 Key 生成
+    │   ├── routers/            # 接口：账户、笔记、实例、对话、网关、创作工坊、MCP 等
+    │   └── services/           # 编排器、网关、协议转换、ComfyUI、工作流转换、语音等
+    └── tests/
 ```
-
-运行测试（需先构建一次前端，其中一项用例会检查静态资源）：
-
-```bash
-cd backend && python -m pytest
-```
-
-涉及 ComfyUI / vLLM / llama.cpp 笔记的用例会在同级 `my-colab` 目录或 `COLAB_WEB_TEST_NOTEBOOKS_DIR` 指向的目录里寻找这些笔记，找不到时自动跳过。
 
 ---
 
 ## 开源协议与免责声明
 
-- **开源协议**：本项目采用 **[GNU Affero General Public License v3.0 (AGPL-3.0)](./LICENSE)** 开源发布。任何基于本项目提供网络服务的修改版本均需遵循 AGPL-3.0 条款公开对应源代码。
-- **免责声明**：
-  1. 本项目为独立开源管理工具，与 Google LLC、Google Colaboratory 及 Cloudflare, Inc. 无任何官方关联或背书。
-  2. 请严格遵守 [Google Colab 服务条款](https://research.google.com/colaboratory/faq.html) 与所在地区的法律法规，合理使用个人已订阅的算力资源，勿用于滥用、违规挖矿或未经授权的用途。
-  3. 生产环境部署时请务必设置强密码与自定义 `MASTER_KEY`，妥善保管 `./data/` 目录与 `.env` 文件，切勿将真实凭证提交至代码仓库。
+- 本项目采用 **[GNU Affero General Public License v3.0 (AGPL-3.0)](./LICENSE)** 发布。基于本项目提供网络服务的修改版本，需要按该协议公开对应的源代码。
+- 本项目是独立的开源管理工具，与 Google LLC、Google Colaboratory、Cloudflare, Inc. 没有官方关联。
+- 请遵守 [Google Colab 服务条款](https://research.google.com/colaboratory/faq.html)和所在地区的法律法规，合理使用自己订阅的算力，不要用于滥用、挖矿或未经授权的用途。
+- 生产环境请设置强密码和固定的 `MASTER_KEY`。
