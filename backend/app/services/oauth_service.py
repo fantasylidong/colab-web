@@ -38,6 +38,7 @@ class _PendingOAuthFlow:
     redirect_uri: str
     state: str
     expires_at: float
+    code_verifier: str = ""
 
 
 def _decode_jwt_payload_unverified(id_token: str) -> Dict[str, Any]:
@@ -104,6 +105,14 @@ class OAuthService:
         redirect_uri = settings.google_oauth_redirect_uri
         flow_id = secrets.token_urlsafe(16)
         state = secrets.token_urlsafe(24)
+        # PKCE (RFC 7636). Google rejects this client + copy-paste redirect with
+        # `redirect_uri_mismatch` unless the request carries a code challenge.
+        code_verifier = secrets.token_urlsafe(64)
+        code_challenge = (
+            base64.urlsafe_b64encode(hashlib.sha256(code_verifier.encode("ascii")).digest())
+            .rstrip(b"=")
+            .decode("ascii")
+        )
 
         params = {
             "response_type": "code",
@@ -114,6 +123,8 @@ class OAuthService:
             "access_type": "offline",
             "prompt": "consent",
             "token_usage": "remote",
+            "code_challenge": code_challenge,
+            "code_challenge_method": "S256",
         }
         auth_url = f"{GOOGLE_AUTH_URL}?{urlencode(params)}"
 
@@ -128,6 +139,7 @@ class OAuthService:
             redirect_uri=redirect_uri,
             state=state,
             expires_at=time.monotonic() + self._flow_ttl_seconds,
+            code_verifier=code_verifier,
         )
 
         if settings.colab_provider == "mock":
@@ -190,6 +202,8 @@ class OAuthService:
             "redirect_uri": flow.redirect_uri,
             "grant_type": "authorization_code",
         }
+        if flow.code_verifier:
+            token_payload["code_verifier"] = flow.code_verifier
         async with self._client() as client:
             resp = await client.post(GOOGLE_TOKEN_URL, data=token_payload)
             try:

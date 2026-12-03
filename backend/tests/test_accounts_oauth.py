@@ -156,3 +156,47 @@ async def test_multi_account_oauth_and_adc_flow(
     remaining = list_after.json()
     assert len(remaining) == 1
     assert remaining[0]["id"] == acc_beta["id"]
+
+
+@pytest.mark.asyncio
+async def test_oauth_flow_uses_pkce_end_to_end(test_settings) -> None:
+    """Google answers `redirect_uri_mismatch` for this client + copy-paste redirect unless the
+    authorization request carries a PKCE challenge, and the token exchange must present its verifier."""
+    import base64
+    import hashlib
+    from urllib.parse import parse_qs, urlparse
+
+    from app.schemas import OAuthStartRequest
+    from app.services.oauth_service import OAuthService
+
+    test_settings.colab_provider = "real"
+    token_requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "oauth2.googleapis.com":
+            token_requests.append(parse_qs(request.content.decode()))
+            return httpx.Response(200, json={"refresh_token": "1//refresh", "access_token": "ya29.token"})
+        return httpx.Response(200, json={"email": "pkce@example.com"})
+
+    service = OAuthService(http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    started = service.start_flow(OAuthStartRequest(name="pkce-account", tier="pro"))
+
+    query = parse_qs(urlparse(started.auth_url).query)
+    assert query["code_challenge_method"] == ["S256"]
+    assert query["token_usage"] == ["remote"] and query["prompt"] == ["consent"]
+    challenge = query["code_challenge"][0]
+
+    result = await service.complete_flow(started.flow_id, "4/0AbCdEf-auth-code")
+    assert result["email"] == "pkce@example.com"
+    assert result["credentials_dict"]["refresh_token"] == "1//refresh"
+
+    sent = token_requests[0]
+    assert sent["code"] == ["4/0AbCdEf-auth-code"] and sent["grant_type"] == ["authorization_code"]
+    verifier = sent["code_verifier"][0]
+    expected = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    assert expected == challenge  # the verifier really belongs to the challenge that was sent
+    assert 43 <= len(verifier) <= 128  # RFC 7636 length bounds
+
+    # Each login attempt gets its own challenge.
+    again = service.start_flow(OAuthStartRequest(name="other", tier="pro"))
+    assert parse_qs(urlparse(again.auth_url).query)["code_challenge"][0] != challenge
