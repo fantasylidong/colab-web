@@ -354,7 +354,7 @@ async def test_real_cli_commands_for_cpu_runtimes_and_long_silent_cells(test_set
     async def fake_env(_account):
         yield "colab", tmp_path / "sessions.json", {}
 
-    async def fake_run(cmd, _env, _on_log):
+    async def fake_run(cmd, _env, _on_log, idle_timeout=None):
         commands.append(list(cmd))
         return 0, []
 
@@ -374,8 +374,130 @@ async def test_real_cli_commands_for_cpu_runtimes_and_long_silent_cells(test_set
     notebook.write_text("{}", encoding="utf-8")
     await provider.exec_notebook(account=account, session_name="s-gpu", notebook_path=notebook, on_log=on_log)
     exec_cmd = commands[2]
-    assert exec_cmd[exec_cmd.index("--timeout") + 1] == "0"  # no idle limit by default
+    assert exec_cmd[exec_cmd.index("--timeout") + 1] == "1800"  # far above the CLI's 30 s default
 
     test_settings.colab_exec_idle_timeout_seconds = 900
     await provider.exec_notebook(account=account, session_name="s-gpu", notebook_path=notebook, on_log=on_log)
     assert commands[3][commands[3].index("--timeout") + 1] == "900"
+
+
+@pytest.mark.asyncio
+async def test_high_ram_shape_falls_back_and_cli_errors_are_readable(test_settings, monkeypatch, tmp_path) -> None:
+    """Observed on Colab: T4 with the high-RAM shape answers 503 while the standard T4 is free."""
+    from contextlib import asynccontextmanager
+
+    from app.services.colab_provider import RealColabCLIProvider, _summarize_cli_failure
+
+    traceback_lines = [
+        "[colab] Creating session 's'...",
+        "╭───────────────────── Traceback (most recent call last) ──────────────────────╮",
+        "│   241 │   │   │   │   response=response,                                     │",
+        "╰──────────────────────────────────────────────────────────────────────────────╯",
+        "ColabRequestError: Failed to issue request POST ",
+        "https://colab.research.google.com/tun/m/assign?nbh=abc&variant=GPU&accelerator=T4&shape=hm: Service Unavailable",
+    ]
+    summary = _summarize_cli_failure(traceback_lines)
+    assert summary.startswith("ColabRequestError: Failed to issue request POST")
+    assert summary.endswith("Service Unavailable") and "│" not in summary
+    assert _summarize_cli_failure([]) == "no output"
+
+    provider = RealColabCLIProvider()
+    commands, logs = [], []
+
+    @asynccontextmanager
+    async def fake_env(_account):
+        yield "colab", tmp_path / "sessions.json", {}
+
+    envs = []
+
+    async def fake_run(cmd, env, _on_log, idle_timeout=None):
+        commands.append(list(cmd))
+        envs.append(dict(env))
+        return (1, traceback_lines) if "--high-mem" in cmd else (0, ["[colab] Session READY."])
+
+    async def on_log(line: str) -> None:
+        logs.append(line)
+
+    monkeypatch.setattr(provider, "_isolated_cli_env", fake_env)
+    monkeypatch.setattr(provider, "_run_streaming", fake_run)
+    account = type("Account", (), {"name": "acct-cli", "id": "a1"})()
+
+    await provider.create_session(account=account, session_name="s", gpu_type="T4", high_mem=True, on_log=on_log)
+    assert "--high-mem" in commands[0] and "--high-mem" not in commands[1]
+    assert any("standard shape" in line for line in logs)
+    # The high-RAM attempt fails fast; the fallback keeps the CLI's normal retry behaviour.
+    assert envs[0].get("COLAB_CLI_ASSIGN_RETRIES") == "0" and "COLAB_CLI_ASSIGN_RETRIES" not in envs[1]
+
+    # A genuine failure still surfaces, with the readable reason.
+    async def always_fail(cmd, _env, _on_log, idle_timeout=None):
+        return 1, [line.replace("&shape=hm", "") for line in traceback_lines]
+
+    monkeypatch.setattr(provider, "_run_streaming", always_fail)
+    with pytest.raises(RuntimeError) as excinfo:
+        await provider.create_session(account=account, session_name="s", gpu_type="L4", high_mem=False, on_log=on_log)
+    assert "Service Unavailable" in str(excinfo.value) and "│" not in str(excinfo.value)
+
+
+@pytest.mark.asyncio
+async def test_exec_retries_a_dropped_kernel_connection_and_never_hangs(test_settings, monkeypatch, tmp_path) -> None:
+    """Observed on Colab: right after a VM is assigned, `colab exec` can print "Connection was lost."
+    before the first cell and then never exit."""
+    import sys as _sys
+    from contextlib import asynccontextmanager
+
+    from app.services import colab_provider
+    from app.services.colab_provider import RealColabCLIProvider
+
+    provider = RealColabCLIProvider()
+    account = type("Account", (), {"name": "acct-cli", "id": "a1"})()
+    notebook = tmp_path / "nb.ipynb"
+    notebook.write_text("{}", encoding="utf-8")
+    logs = []
+
+    async def on_log(line: str) -> None:
+        logs.append(line)
+
+    @asynccontextmanager
+    async def fake_env(_account):
+        yield "colab", tmp_path / "sessions.json", {}
+
+    monkeypatch.setattr(provider, "_isolated_cli_env", fake_env)
+    monkeypatch.setattr(colab_provider.asyncio, "sleep", lambda *_a, **_k: _noop())
+
+    # 1. Dropped before any cell ran: retried, then succeeds.
+    outcomes = [
+        (1, ["[colab] Parsing notebook 'nb.ipynb'...", "RuntimeError: Connection was lost."]),
+        (0, ["[colab] Executing cell 1/2...", "done"]),
+    ]
+
+    async def flaky(cmd, _env, _on_log, idle_timeout=None):
+        return outcomes.pop(0)
+
+    monkeypatch.setattr(provider, "_run_streaming", flaky)
+    await provider.exec_notebook(account=account, session_name="s", notebook_path=notebook, on_log=on_log)
+    assert outcomes == [] and any("retrying (1/2)" in line for line in logs)
+
+    # 2. Dropped after a cell started: not retried (the cell may have had side effects).
+    async def mid_run(cmd, _env, _on_log, idle_timeout=None):
+        return 1, ["[colab] Executing cell 1/2...", "RuntimeError: Connection was lost."]
+
+    monkeypatch.setattr(provider, "_run_streaming", mid_run)
+    with pytest.raises(RuntimeError, match="Connection was lost"):
+        await provider.exec_notebook(account=account, session_name="s", notebook_path=notebook, on_log=on_log)
+
+    # 3. The streaming runner itself stops a CLI that reports the loss and then hangs.
+    monkeypatch.undo()
+    monkeypatch.setattr(colab_provider, "_FATAL_EXIT_GRACE_SECONDS", 0.5)
+    hang = [_sys.executable, "-c", "import time; print('RuntimeError: Connection was lost.', flush=True); time.sleep(60)"]
+    rc, lines = await RealColabCLIProvider()._run_streaming(hang, {}, on_log)
+    assert rc == colab_provider._ABORTED_EXIT_CODE
+    assert "did not exit after losing the kernel connection" in lines[-1]
+
+    # ...and one that simply goes silent for longer than the idle limit.
+    silent = [_sys.executable, "-c", "import time; print('started', flush=True); time.sleep(60)"]
+    rc, lines = await RealColabCLIProvider()._run_streaming(silent, {}, on_log, idle_timeout=0.5)
+    assert rc == colab_provider._ABORTED_EXIT_CODE and "No output for" in lines[-1]
+
+
+async def _noop() -> None:
+    return None

@@ -75,9 +75,9 @@ class Settings(BaseSettings):
     default_idle_timeout_minutes: int = 25
     watchdog_interval_seconds: int = 30
     runtime_boot_timeout_seconds: int = 900
-    # Seconds `colab exec` may stay silent before it is aborted (0 = no limit). Package installs and
-    # model downloads are often quiet for minutes.
-    colab_exec_idle_timeout_seconds: int = 0
+    # Seconds `colab exec` may stay silent before it is aborted (0 = no limit). The CLI's own default
+    # is 30 s, which package installs and model downloads routinely exceed.
+    colab_exec_idle_timeout_seconds: int = 1800
     # How long one gateway request waits for a stopped machine to boot before answering 503 with
     # Retry-After (the machine keeps booting; clients simply ask again).
     gateway_wake_timeout_seconds: int = 540

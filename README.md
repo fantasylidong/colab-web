@@ -725,7 +725,7 @@ python templates/station/build_notebooks.py
 | `DEFAULT_IDLE_TIMEOUT_MINUTES` | `25` | 默认的空闲停机时间，`0` 表示不自动停机 |
 | `RUNTIME_BOOT_TIMEOUT_SECONDS` | `900` | 等待机器启动的最长时间 |
 | `GATEWAY_WAKE_TIMEOUT_SECONDS` | `540` | 一次网关请求等待机器开机的最长时间，超过后返回可重试的 503 |
-| `COLAB_EXEC_IDLE_TIMEOUT_SECONDS` | `0` | 执行笔记时允许多久没有任何输出，`0` 表示不限。装依赖、下模型时常常几分钟没有输出 |
+| `COLAB_EXEC_IDLE_TIMEOUT_SECONDS` | `1800` | 执行笔记时允许多久没有任何输出，`0` 表示不限。装依赖、下模型时常常几分钟没有输出 |
 | `GATEWAY_UPSTREAM_TIMEOUT_SECONDS` | `600` | 网关等待上游响应的最长时间 |
 | `GATEWAY_IMAGE_WAIT_SECONDS` | `300` | 生图接口同步等待 ComfyUI 出图的最长时间 |
 | `WATCHDOG_INTERVAL_SECONDS` | `30` | 空闲检查的间隔 |

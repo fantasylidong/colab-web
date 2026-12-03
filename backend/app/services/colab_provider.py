@@ -201,6 +201,26 @@ async def _port_accepts_connections(port: int) -> bool:
     return True
 
 
+_TRACEBACK_FRAME_CHARS = "│╭╰─❱┃┏┗━"
+# Messages after which the kernel connection is gone and the command cannot make progress.
+_FATAL_CLI_MARKERS = ("Connection was lost.", "before the code finished.")
+_FATAL_EXIT_GRACE_SECONDS = 20.0
+_ABORTED_EXIT_CODE = -9
+_EXEC_CONNECTION_RETRIES = 2
+
+
+def _summarize_cli_failure(lines: List[str]) -> str:
+    """The reason a CLI call failed, without the boxed traceback the CLI prints around it."""
+    meaningful = [
+        line.strip()
+        for line in lines
+        if line.strip() and line.strip()[0] not in _TRACEBACK_FRAME_CHARS and not line.startswith("[colab] ")
+    ]
+    tail = meaningful[-4:] or [line.strip() for line in lines[-3:] if line.strip()]
+    # The CLI wraps long messages; rejoin them into one sentence.
+    return " ".join(tail)[:600] if tail else "no output"
+
+
 def _exec_timeout_args() -> List[str]:
     """`colab exec` gives up after 30 s without output by default. Installing packages or downloading
     model weights is routinely silent for longer, so the limit is set explicitly (0 = no limit)."""
@@ -237,7 +257,14 @@ class RealColabCLIProvider(BaseColabProvider):
         cmd: List[str],
         env: Dict[str, str],
         on_log: LogCallback,
+        idle_timeout: Optional[float] = None,
     ) -> Tuple[int, List[str]]:
+        """Run a CLI command, streaming its output line by line.
+
+        ``idle_timeout`` bounds how long the command may stay silent. Independently of it, once the
+        CLI reports that it lost the kernel it gets a short grace period to exit: observed against
+        Colab, it can print "Connection was lost." and then never return.
+        """
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
@@ -246,14 +273,33 @@ class RealColabCLIProvider(BaseColabProvider):
         )
         lines: List[str] = []
         assert proc.stdout is not None
+        fatal_seen = False
         while True:
-            raw = await proc.stdout.readline()
+            wait_for = _FATAL_EXIT_GRACE_SECONDS if fatal_seen else idle_timeout
+            try:
+                raw = await asyncio.wait_for(proc.stdout.readline(), timeout=wait_for)
+            except asyncio.TimeoutError:
+                note = (
+                    "[colab-cli] The CLI did not exit after losing the kernel connection; stopped it."
+                    if fatal_seen
+                    else f"[colab-cli] No output for {wait_for:.0f}s; stopped the command."
+                )
+                lines.append(note)
+                await on_log(note)
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
+                return _ABORTED_EXIT_CODE, lines
             if not raw:
                 break
             line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
             if line:
                 lines.append(line)
                 await on_log(line)
+                if any(marker in line for marker in _FATAL_CLI_MARKERS):
+                    fatal_seen = True
         rc = await proc.wait()
         return rc, lines
 
@@ -279,13 +325,17 @@ class RealColabCLIProvider(BaseColabProvider):
             if (gpu_type or "").strip().upper() not in ("", "CPU", "NONE"):
                 base_cmd += ["--gpu", gpu_type]
             cmd = list(base_cmd)
+            first_env = env
             if high_mem:
                 cmd.append("--high-mem")
+                # The CLI retries a 503 for minutes; the high-RAM attempt should fail fast because
+                # there is a fallback (the standard shape) to try next.
+                first_env = {**env, "COLAB_CLI_ASSIGN_RETRIES": "0"}
 
             await on_log(
                 f"[colab-cli] Creating session '{session_name}' (gpu={gpu_type}, high_mem={high_mem}) for account '{account.name}'"
             )
-            rc, lines = await self._run_streaming(cmd, env, on_log)
+            rc, lines = await self._run_streaming(cmd, first_env, on_log)
 
             if rc != 0 and high_mem:
                 combined = "\n".join(lines).lower()
@@ -299,10 +349,16 @@ class RealColabCLIProvider(BaseColabProvider):
                         "[colab-cli] CLI version does not support --high-mem; retrying without --high-mem..."
                     )
                     rc, lines = await self._run_streaming(base_cmd, env, on_log)
+                elif "shape=hm" in combined and "service unavailable" in combined:
+                    # The high-RAM shape of this accelerator is not on offer right now (or for this
+                    # plan); the standard shape often is, and a machine beats no machine.
+                    await on_log(
+                        f"[colab-cli] High-RAM shape of {gpu_type} is unavailable; retrying with the standard shape..."
+                    )
+                    rc, lines = await self._run_streaming(base_cmd, env, on_log)
 
             if rc != 0:
-                tail = " | ".join(lines[-5:]) if lines else "no output"
-                raise RuntimeError(f"colab new failed (exit {rc}): {tail}")
+                raise RuntimeError(f"colab new failed (exit {rc}): {_summarize_cli_failure(lines)}")
 
     async def mount_drive(
         self,
@@ -402,8 +458,7 @@ class RealColabCLIProvider(BaseColabProvider):
                 raise
 
             if rc != 0:
-                tail = " | ".join(lines[-5:]) if lines else "no output"
-                raise RuntimeError(f"colab drivemount failed (exit {rc}): {tail}")
+                raise RuntimeError(f"colab drivemount failed (exit {rc}): {_summarize_cli_failure(lines)}")
 
     async def exec_notebook(
         self,
@@ -430,10 +485,26 @@ class RealColabCLIProvider(BaseColabProvider):
             await on_log(
                 f"[colab-cli] Executing patched notebook '{notebook_path.name}' on session '{session_name}'..."
             )
-            rc, lines = await self._run_streaming(cmd, env, on_log)
-            if rc != 0:
-                tail = " | ".join(lines[-5:]) if lines else "no output"
-                raise RuntimeError(f"colab exec failed (exit {rc}): {tail}")
+            idle_limit = float(get_settings().colab_exec_idle_timeout_seconds) or None
+            # Leave the CLI a little longer than its own idle limit so it reports the timeout itself.
+            watchdog = idle_limit + 60 if idle_limit else None
+            for attempt in range(_EXEC_CONNECTION_RETRIES + 1):
+                rc, lines = await self._run_streaming(cmd, env, on_log, idle_timeout=watchdog)
+                if rc == 0:
+                    break
+                # A freshly assigned VM sometimes drops the kernel socket before the first cell
+                # starts. Nothing has run yet, so running the notebook again is safe.
+                lost_before_start = any("Connection was lost." in line for line in lines) and not any(
+                    "Executing cell" in line for line in lines
+                )
+                if lost_before_start and attempt < _EXEC_CONNECTION_RETRIES:
+                    await on_log(
+                        f"[colab-cli] Kernel connection dropped before the notebook started; retrying "
+                        f"({attempt + 1}/{_EXEC_CONNECTION_RETRIES})..."
+                    )
+                    await asyncio.sleep(5)
+                    continue
+                raise RuntimeError(f"colab exec failed (exit {rc}): {_summarize_cli_failure(lines)}")
 
             if cf_tunnel_token and cf_mode == "direct_tunnel":
                 combined = "\n".join(lines).lower()
