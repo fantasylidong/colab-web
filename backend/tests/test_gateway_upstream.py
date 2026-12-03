@@ -555,3 +555,41 @@ async def test_real_upstream_speech_page_options_and_synthesis(
     assert (await client.post(base, headers=admin_headers, json={"input": "hi", "speed": 9})).status_code == 422
     missing = await client.post("/api/conversations/nope/speech", headers=admin_headers, json={"input": "hi"})
     assert missing.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_default_alias_skips_embedding_models_listed_first(
+    client: httpx.AsyncClient, admin_headers, db_session, test_settings, upstream: FakeUpstream
+) -> None:
+    """Seen on Ollama: /v1/models listed "nomic-embed-text:latest" before "gemma3:12b", so a chat
+    request for "default" was sent to the embedder and rejected."""
+    from app.services.gateway_service import _looks_like_non_chat_model, gateway_service
+
+    key, runtime, _conv = await _real_runtime(
+        client, admin_headers, db_session, test_settings, upstream, "Ollama_Multimodal_Station", "acct-order"
+    )
+    gateway_service._model_cache[runtime.id] = (
+        float("inf"),
+        ["nomic-embed-text:latest", "bge-reranker-v2-m3", "gemma3:12b", "llama3.2:3b"],
+    )
+    try:
+        resp = await client.post(
+            "/gateway/v1/chat/completions",
+            headers={"Authorization": f"Bearer {key}"},
+            json={"model": "default", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert resp.status_code == 200, resp.text
+        assert upstream.last("/v1/chat/completions")["json"]["model"] == "gemma3:12b"
+
+        # An explicit model name is still sent as-is, even an embedding one.
+        await client.post(
+            "/gateway/v1/chat/completions",
+            headers={"Authorization": f"Bearer {key}"},
+            json={"model": "nomic-embed-text:latest", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert upstream.last("/v1/chat/completions")["json"]["model"] == "nomic-embed-text:latest"
+    finally:
+        gateway_service._model_cache.pop(runtime.id, None)
+
+    assert _looks_like_non_chat_model("BAAI/bge-m3") and _looks_like_non_chat_model("Systran/faster-whisper-large-v3")
+    assert not _looks_like_non_chat_model("qwen3:8b") and not _looks_like_non_chat_model("gemma3:12b")

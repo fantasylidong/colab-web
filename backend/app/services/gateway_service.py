@@ -64,6 +64,17 @@ def _still_booting(session_name: str) -> HTTPException:
     )
 
 
+_NON_CHAT_MODEL_HINTS = (
+    "embed", "bge-", "e5-", "gte-", "minilm", "rerank", "whisper", "tts", "kokoro", "piper", "clip",
+)
+
+
+def _looks_like_non_chat_model(model_id: str) -> bool:
+    """Embedding, reranking and speech models cannot answer a chat request."""
+    low = model_id.lower()
+    return any(hint in low for hint in _NON_CHAT_MODEL_HINTS)
+
+
 class UpstreamResponseError(HTTPException):
     """An error answered by the Colab runtime itself; carries the original body so the gateway can
     relay it verbatim (OpenAI/Anthropic SDKs parse their native error envelopes)."""
@@ -554,11 +565,14 @@ class GatewayService:
         served = await self.list_upstream_models(runtime)
         if requested_str and requested_str in served:
             return requested_str
-        if label and (label in served or not served):
+        if label and label != "default" and (label in served or not served):
             return label
         if served:
-            return served[0]
-        return requested_str or label or "default"
+            # Multi-model servers list embedding / reranking models next to chat models, in no
+            # useful order (seen on Ollama: the embedder came first, so "default" chat failed).
+            chat_capable = [mid for mid in served if not _looks_like_non_chat_model(mid)]
+            return (chat_capable or served)[0]
+        return requested_str or (label if label != "default" else "") or "default"
 
     # ------------------------------------------------------------------
     # OpenAI Chat Completions
