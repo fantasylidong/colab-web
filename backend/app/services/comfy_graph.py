@@ -287,13 +287,6 @@ class _Converter:
     # ---- node emission ------------------------------------------------------------
 
     def _node_inputs(self, scope: _Scope, node: Dict[str, Any], spec: Dict[str, Any]) -> Dict[str, Any]:
-        declared = spec.get("input") or {}
-        ordered: List[Tuple[str, Any]] = []
-        for section in ("required", "optional"):
-            section_inputs = declared.get(section) or {}
-            if isinstance(section_inputs, dict):
-                ordered.extend(section_inputs.items())
-
         values = node.get("widgets_values")
         sockets = {
             inp["name"]: inp
@@ -301,34 +294,54 @@ class _Converter:
             if isinstance(inp, dict) and inp.get("name")
         }
         inputs: Dict[str, Any] = {}
-        cursor = 0
-        ran_short = False
+        declared_names: Set[str] = set()
+        state = {"cursor": 0, "ran_short": False}
 
-        for name, raw in ordered:
-            input_type, opts = _parse_input_spec(raw)
-            widget_value: Any = _MISSING
-            if _is_widget_input(input_type, opts):
-                if isinstance(values, list):
-                    if cursor < len(values):
-                        widget_value = values[cursor]
-                        cursor += 1
-                        cursor = self._skip_companion_widgets(values, cursor, name, input_type, opts)
-                    else:
-                        ran_short = True
-                elif isinstance(values, dict) and name in values:
-                    widget_value = values[name]
+        def consume(declared: Any, prefix: str) -> None:
+            """Walk a node's (or a dynamic option's) declared inputs in definition order."""
+            ordered: List[Tuple[str, Any]] = []
+            for section in ("required", "optional"):
+                section_inputs = (declared or {}).get(section) or {}
+                if isinstance(section_inputs, dict):
+                    ordered.extend(section_inputs.items())
 
-            link_id = (sockets.get(name) or {}).get("link")
-            resolved = self._resolve_link(scope, link_id) if link_id is not None else None
-            if isinstance(resolved, _Literal):
-                inputs[name] = resolved.value
-            elif resolved is not None:
-                inputs[name] = [resolved[0], resolved[1]]
-            elif widget_value is not _MISSING:
-                inputs[name] = widget_value
+            for short_name, raw in ordered:
+                name = f"{prefix}{short_name}"
+                declared_names.add(name)
+                input_type, opts = _parse_input_spec(raw)
+                widget_value: Any = _MISSING
+                if _is_widget_input(input_type, opts):
+                    if isinstance(values, list):
+                        if state["cursor"] < len(values):
+                            widget_value = values[state["cursor"]]
+                            state["cursor"] = self._skip_companion_widgets(
+                                values, state["cursor"] + 1, short_name, input_type, opts
+                            )
+                        else:
+                            state["ran_short"] = True
+                    elif isinstance(values, dict) and name in values:
+                        widget_value = values[name]
 
-        # Sockets the definition does not list by name (auto-growing / dynamic inputs such as "values.a").
-        declared_names = {name for name, _ in ordered}
+                link_id = (sockets.get(name) or {}).get("link")
+                resolved = self._resolve_link(scope, link_id) if link_id is not None else None
+                if isinstance(resolved, _Literal):
+                    inputs[name] = resolved.value
+                elif resolved is not None:
+                    inputs[name] = [resolved[0], resolved[1]]
+                elif widget_value is not _MISSING:
+                    inputs[name] = widget_value
+
+                # A dynamic combo selects one option; that option's own inputs follow it, addressed
+                # as "<combo>.<input>" both in the editor and in the API prompt.
+                if input_type == "COMFY_DYNAMICCOMBO_V3" and name in inputs and not isinstance(inputs[name], list):
+                    for option in opts.get("options") or []:
+                        if isinstance(option, dict) and option.get("key") == inputs[name]:
+                            consume(option.get("inputs"), f"{name}.")
+                            break
+
+        consume(spec.get("input"), "")
+
+        # Sockets the definition does not list by name (auto-growing inputs such as "values.a").
         for name, socket in sockets.items():
             if name in declared_names or socket.get("link") is None:
                 continue
@@ -338,7 +351,7 @@ class _Converter:
             elif resolved is not None:
                 inputs[name] = [resolved[0], resolved[1]]
 
-        if ran_short:
+        if state["ran_short"]:
             self.warnings.append(
                 f"节点 {scope.prefix}{node.get('id')}（{node.get('type')}）保存的控件值少于节点定义，"
                 "缺少的输入将使用服务端默认值（工作流可能是用旧版节点保存的）"
@@ -546,8 +559,13 @@ def patch_prompt_graph(
     height: Optional[int] = None,
     frames: Optional[int] = None,
     node_overrides: Optional[Dict[str, Any]] = None,
+    extra_inputs: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Dict[str, Any], List[str]]:
-    """Patch an API-format prompt graph by semantic role and/or explicit dot-path overrides."""
+    """Patch an API-format prompt graph by semantic role and/or explicit dot-path overrides.
+
+    ``extra_inputs`` maps an input name (``cfg``, ``denoise``, ``sampler_name``...) to a value that is
+    written to every node holding that input as a plain value; linked inputs are left alone.
+    """
     patched = copy.deepcopy(graph)
     changes: List[str] = []
     roles = _conditioning_roles(patched)
@@ -630,6 +648,18 @@ def patch_prompt_graph(
                 if key in inputs:
                     _set_number(patched, node_id, key, frames, changes, replace_computed_link=True)
                     break
+
+    for input_name, value in (extra_inputs or {}).items():
+        if value is None:
+            continue
+        for node_id, node, inputs in nodes():
+            if _is_constant_node(node) or input_name not in inputs:
+                continue
+            current = inputs[input_name]
+            if isinstance(current, list) or isinstance(current, bool) != isinstance(value, bool):
+                continue
+            inputs[input_name] = value
+            changes.append(f"{node_id}.inputs.{input_name}")
 
     _apply_overrides(patched, node_overrides or {}, changes)
     return patched, changes

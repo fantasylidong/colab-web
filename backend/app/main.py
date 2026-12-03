@@ -23,6 +23,7 @@ from .routers import (
     notebooks,
     runtimes,
     settings_vault,
+    speech,
     studio,
 )
 from .security import hash_password
@@ -99,6 +100,7 @@ def create_app() -> FastAPI:
     app.include_router(agent.router)
     app.include_router(mcp_server.router)
     app.include_router(studio.router)
+    app.include_router(speech.router)
 
     @app.get("/api/health", tags=["health"])
     async def health_check() -> Dict[str, str]:

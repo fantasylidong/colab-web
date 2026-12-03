@@ -454,3 +454,77 @@ def test_node_overrides_address_subgraph_nodes() -> None:
     assert patched["10:9"]["inputs"]["cfg"] == 3.5
     assert patched["10:11"]["inputs"]["value"] == 8
     assert changes == ["10:9.inputs.cfg", "10:11.inputs.value"]
+
+
+def test_dynamic_combo_inputs_follow_the_selected_option() -> None:
+    """A dynamic combo stores its selected key, then that option's own widgets, in order."""
+    object_info = {
+        "TextGenerate": _spec(
+            {
+                "prompt": ["STRING", {"multiline": True}],
+                "sampling_mode": [
+                    "COMFY_DYNAMICCOMBO_V3",
+                    {
+                        "options": [
+                            {
+                                "key": "on",
+                                "inputs": {
+                                    "required": {
+                                        "temperature": ["FLOAT", {}],
+                                        "seed": ["INT", {"control_after_generate": True}],
+                                    }
+                                },
+                            },
+                            {"key": "off", "inputs": {"required": {}}},
+                        ]
+                    },
+                ],
+                "max_length": ["INT", {}],
+            }
+        ),
+        "Number": _spec({"value": ["INT", {}]}),
+    }
+    on = {
+        "nodes": [
+            {"id": 1, "type": "Number", "inputs": [], "widgets_values": [77]},
+            {
+                "id": 2,
+                "type": "TextGenerate",
+                "inputs": [_sock("sampling_mode.seed", "INT", 5, widget=True)],
+                "widgets_values": ["describe a cat", "on", 0.7, 123, "randomize", 256],
+            },
+        ],
+        "links": [[5, 1, 0, 2, 0, "INT"]],
+    }
+    prompt = convert_ui_workflow(on, object_info).prompt
+    assert prompt["2"]["inputs"] == {
+        "prompt": "describe a cat",
+        "sampling_mode": "on",
+        "sampling_mode.temperature": 0.7,
+        "sampling_mode.seed": ["1", 0],  # nested inputs can be wired too
+        "max_length": 256,  # ...and the widgets after the combo stay aligned
+    }
+
+    off = {
+        "nodes": [{"id": 2, "type": "TextGenerate", "inputs": [], "widgets_values": ["describe a cat", "off", 256]}],
+        "links": [],
+    }
+    assert convert_ui_workflow(off, object_info).prompt["2"]["inputs"] == {
+        "prompt": "describe a cat",
+        "sampling_mode": "off",
+        "max_length": 256,
+    }
+
+
+def test_extra_inputs_only_touch_plain_values() -> None:
+    graph = {
+        "1": {"class_type": "PrimitiveFloat", "inputs": {"value": 1.0}},
+        "2": {"class_type": "KSampler", "inputs": {"cfg": 7.0, "denoise": 1.0, "sampler_name": "euler"}},
+        "3": {"class_type": "CFGGuider", "inputs": {"cfg": ["1", 0]}},
+    }
+    patched, changes = patch_prompt_graph(
+        graph, extra_inputs={"cfg": 4.5, "denoise": 0.6, "sampler_name": None, "scheduler": "karras"}
+    )
+    assert patched["2"]["inputs"] == {"cfg": 4.5, "denoise": 0.6, "sampler_name": "euler"}
+    assert patched["3"]["inputs"]["cfg"] == ["1", 0]  # linked: the workflow decides
+    assert changes == ["2.inputs.cfg", "2.inputs.denoise"]

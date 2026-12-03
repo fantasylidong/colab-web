@@ -275,9 +275,12 @@ class ComfyUIService:
 
     async def find_workflow_file(self, rt: RuntimeInstance, candidates: List[str]) -> Optional[str]:
         """First candidate file name that exists among this ComfyUI's saved workflows."""
-        data = await self._request_json(
-            "GET", f"{self._resolve_base_url(rt)}/api/userdata?dir=workflows&recurse=true"
-        )
+        try:
+            data = await self._request_json(
+                "GET", f"{self._resolve_base_url(rt)}/api/userdata?dir=workflows&recurse=true"
+            )
+        except httpx.HTTPError:
+            return None
         available: Dict[str, str] = {}
         for entry in data if isinstance(data, list) else []:
             path = entry if isinstance(entry, str) else str((entry or {}).get("path") or (entry or {}).get("name") or "")
@@ -288,6 +291,50 @@ class ComfyUIService:
             hit = available.get(candidate.lower())
             if hit:
                 return hit
+        return None
+
+    async def find_workflow(
+        self, rt: RuntimeInstance, candidates: List[str]
+    ) -> Optional[Tuple[Dict[str, Any], str]]:
+        """Locate a workflow by candidate file names in every place a ComfyUI machine keeps them.
+
+        Order: the user's saved workflows (which a station notebook may have adapted to the installed
+        model files), then the official templates bundled with ComfyUI, then the example workflows
+        shipped by installed custom-node packs. Returns ``(workflow_json, where_it_came_from)``.
+        """
+        if not candidates:
+            return None
+        base = self._resolve_base_url(rt)
+
+        saved = await self.find_workflow_file(rt, candidates)
+        if saved is not None:
+            return await self.load_workflow_file(rt, saved), f"ComfyUI 已保存的工作流「{saved}」"
+
+        stems = [c[: -len(".json")] if c.lower().endswith(".json") else c for c in candidates]
+        for stem in stems:
+            try:
+                data = await self._request_json("GET", f"{base}/templates/{quote(stem, safe='')}.json")
+            except (httpx.HTTPError, ValueError):
+                continue
+            if isinstance(data, dict) and data:
+                return data, f"ComfyUI 自带的官方模板「{stem}」"
+
+        try:
+            packs = await self._request_json("GET", f"{base}/workflow_templates")
+        except (httpx.HTTPError, ValueError):
+            packs = {}
+        wanted = {stem.lower(): stem for stem in stems}
+        for pack, names in packs.items() if isinstance(packs, dict) else []:
+            for name in names if isinstance(names, list) else []:
+                if str(name).lower() not in wanted:
+                    continue
+                url = f"{base}/api/workflow_templates/{quote(str(pack), safe='')}/{quote(str(name), safe='')}.json"
+                try:
+                    data = await self._request_json("GET", url)
+                except (httpx.HTTPError, ValueError):
+                    continue
+                if isinstance(data, dict) and data:
+                    return data, f"节点包「{pack}」自带的示例工作流「{name}」"
         return None
 
     async def to_prompt_graph(

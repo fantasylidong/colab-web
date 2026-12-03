@@ -381,6 +381,19 @@ export interface ConversationSpeechOptionsResponse {
   formats: string[];
 }
 
+export interface SpeechClipResponse {
+  id: string;
+  conversation_id: string;
+  conversation_title: string;
+  text: string;
+  voice: string;
+  model: string;
+  mime_type: string;
+  extension: string;
+  file_size_bytes: number;
+  created_at: string;
+}
+
 export interface ConversationChatRequest {
   message: string;
   temperature?: number;

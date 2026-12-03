@@ -395,3 +395,21 @@ class GalleryAsset(Base):
     tags_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
     is_favorite: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False, index=True)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow, index=True)
+
+
+class SpeechClip(Base):
+    """Audio generated on the speech page, kept on disk so it survives a page reload."""
+
+    __tablename__ = "speech_clips"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    conversation_id: Mapped[str] = mapped_column(String(32), default="", nullable=False, index=True)
+    account_id: Mapped[str] = mapped_column(String(32), default="", nullable=False)
+    text: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    voice: Mapped[str] = mapped_column(String(160), default="", nullable=False)
+    model: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    mime_type: Mapped[str] = mapped_column(String(64), default="audio/mpeg", nullable=False)
+    extension: Mapped[str] = mapped_column(String(16), default="mp3", nullable=False)
+    file_path: Mapped[str] = mapped_column(String(512), default="", nullable=False)
+    file_size_bytes: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow, index=True)

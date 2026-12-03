@@ -337,6 +337,19 @@ class ConversationSpeechOptionsResponse(BaseModel):
     formats: List[str] = Field(default_factory=list)
 
 
+class SpeechClipResponse(BaseModel):
+    id: str
+    conversation_id: str
+    conversation_title: str = ""
+    text: str
+    voice: str
+    model: str
+    mime_type: str
+    extension: str
+    file_size_bytes: int
+    created_at: datetime
+
+
 class ConversationChatResponse(BaseModel):
     user_message: ConversationMessageResponse
     assistant_message: ConversationMessageResponse

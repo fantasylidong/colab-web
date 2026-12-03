@@ -45,6 +45,22 @@ _RELAYED_RESPONSE_HEADERS = {
 }
 
 
+_BOOT_RETRY_AFTER_SECONDS = 30
+
+
+def _still_booting(session_name: str) -> HTTPException:
+    """The machine is still starting. 503 + Retry-After is what OpenAI / Anthropic SDKs retry on by
+    themselves, so a slow first model load does not surface as an error to the caller."""
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail=(
+            f"Runtime '{session_name}' is still starting (loading the model can take several minutes). "
+            f"Retry in {_BOOT_RETRY_AFTER_SECONDS} seconds; the machine keeps booting in the meantime."
+        ),
+        headers={"Retry-After": str(_BOOT_RETRY_AFTER_SECONDS)},
+    )
+
+
 class UpstreamResponseError(HTTPException):
     """An error answered by the Colab runtime itself; carries the original body so the gateway can
     relay it verbatim (OpenAI/Anthropic SDKs parse their native error envelopes)."""
@@ -210,7 +226,9 @@ class GatewayService:
         default_timeout = (
             15.0
             if settings.colab_provider.strip().lower() == "mock"
-            else float(min(180, settings.runtime_boot_timeout_seconds))
+            else float(
+                max(1, min(settings.gateway_wake_timeout_seconds, settings.runtime_boot_timeout_seconds))
+            )
         )
         effective_timeout = wait_timeout if wait_timeout is not None else default_timeout
 
@@ -227,10 +245,7 @@ class GatewayService:
                             rt.id, timeout_seconds=effective_timeout
                         )
                     except TimeoutError as exc:
-                        raise HTTPException(
-                            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-                            detail=str(exc),
-                        ) from exc
+                        raise _still_booting(rt.session_name) from exc
                     except RuntimeError as exc:
                         raise HTTPException(
                             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -279,10 +294,7 @@ class GatewayService:
                 launched.id, timeout_seconds=effective_timeout
             )
         except TimeoutError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-                detail=str(exc),
-            ) from exc
+            raise _still_booting(launched.session_name) from exc
         except RuntimeError as exc:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,

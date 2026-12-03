@@ -387,3 +387,84 @@ async def test_speech_page_endpoints_in_mock_mode(client: httpx.AsyncClient, adm
     assert again.headers["X-Colab-Auto-Woke"] == "false"
 
     assert (await client.get(f"{base}/options")).status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_generated_speech_is_saved_and_can_be_replayed_and_deleted(
+    client: httpx.AsyncClient, admin_headers: Dict[str, str], test_settings
+) -> None:
+    _acc, conv, _key = await _bind_key(client, admin_headers, "Speaches_Audio_Station", "acct-clips")
+    base = f"/api/conversations/{conv['id']}/speech"
+
+    first = await client.post(base, headers=admin_headers, json={"input": "第一条", "voice": "zf_xiaoxiao"})
+    second = await client.post(base, headers=admin_headers, json={"input": "第二条", "model": "tts-1"})
+    assert first.status_code == 200 and second.status_code == 200
+    first_id = first.headers["X-Speech-Clip-Id"]
+
+    clips = (await client.get("/api/speech/clips", headers=admin_headers)).json()
+    assert [c["text"] for c in clips] == ["第二条", "第一条"]  # newest first
+    saved = next(c for c in clips if c["id"] == first_id)
+    assert saved["voice"] == "zf_xiaoxiao" and saved["model"] == "tts-1" and saved["extension"] == "wav"
+    assert saved["conversation_title"] == conv["title"] and saved["file_size_bytes"] == len(first.content)
+
+    # The stored file is exactly what was returned, and survives independently of the response.
+    token = admin_headers["Authorization"].split(" ", 1)[1]
+    audio = await client.get(f"/api/speech/clips/{first_id}/audio?token={token}")  # as an <audio> tag would
+    assert audio.status_code == 200 and audio.content == first.content
+    assert audio.headers["content-type"] == "audio/wav"
+    assert audio.headers["content-disposition"].startswith("inline")
+    download = await client.get(f"/api/speech/clips/{first_id}/audio?download=true", headers=admin_headers)
+    assert download.headers["content-disposition"].startswith("attachment")
+    assert list((test_settings.data_dir / "speech").glob(f"{first_id}.*"))
+
+    assert (await client.get(f"/api/speech/clips/{first_id}/audio")).status_code == 401
+    assert (await client.get("/api/speech/clips")).status_code == 401
+
+    deleted = await client.delete(f"/api/speech/clips/{first_id}", headers=admin_headers)
+    assert deleted.json() == {"deleted": True, "id": first_id}
+    assert not list((test_settings.data_dir / "speech").glob(f"{first_id}.*"))
+    assert (await client.get(f"/api/speech/clips/{first_id}/audio", headers=admin_headers)).status_code == 404
+    assert [c["text"] for c in (await client.get("/api/speech/clips", headers=admin_headers)).json()] == ["第二条"]
+
+    # A failed synthesis leaves nothing behind.
+    assert (await client.post(base, headers=admin_headers, json={"input": ""})).status_code == 422
+    assert len((await client.get("/api/speech/clips", headers=admin_headers)).json()) == 1
+
+
+@pytest.mark.asyncio
+async def test_request_during_a_slow_boot_gets_a_retryable_503(
+    client: httpx.AsyncClient, admin_headers: Dict[str, str], db_session
+) -> None:
+    """A machine that is still loading its model answers 503 + Retry-After (which SDKs retry on by
+    themselves) and no second machine is started."""
+    from fastapi import HTTPException
+    from sqlalchemy import select
+
+    from app.models import Conversation, RuntimeInstance
+    from app.services.gateway_service import gateway_service
+
+    account, conv, _key = await _bind_key(client, admin_headers, "Ollama_Multimodal_Station", "acct-slow-boot")
+    runtime = RuntimeInstance(
+        session_name="cw-slow-boot",
+        account_id=account["id"],
+        notebook_id="Ollama_Multimodal_Station",
+        gpu_type="T4",
+        status="launching_notebook",
+        service_type="ollama",
+    )
+    db_session.add(runtime)
+    await db_session.flush()
+    conversation = await db_session.get(Conversation, conv["id"])
+    conversation.active_runtime_id = runtime.id
+    await db_session.commit()
+
+    with pytest.raises(HTTPException) as excinfo:
+        await gateway_service.ensure_conversation_runtime(db_session, conversation, wait_timeout=0.2)
+    assert excinfo.value.status_code == 503
+    assert excinfo.value.headers == {"Retry-After": "30"}
+    assert "still starting" in excinfo.value.detail
+
+    runtimes = (
+        await db_session.execute(select(RuntimeInstance).where(RuntimeInstance.account_id == account["id"]))
+    ).scalars().all()
+    assert len(runtimes) == 1

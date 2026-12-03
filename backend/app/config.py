@@ -75,6 +75,12 @@ class Settings(BaseSettings):
     default_idle_timeout_minutes: int = 25
     watchdog_interval_seconds: int = 30
     runtime_boot_timeout_seconds: int = 900
+    # Seconds `colab exec` may stay silent before it is aborted (0 = no limit). Package installs and
+    # model downloads are often quiet for minutes.
+    colab_exec_idle_timeout_seconds: int = 0
+    # How long one gateway request waits for a stopped machine to boot before answering 503 with
+    # Retry-After (the machine keeps booting; clients simply ask again).
+    gateway_wake_timeout_seconds: int = 540
     # Max seconds the gateway waits on a Colab upstream (long generations, big audio/video jobs).
     gateway_upstream_timeout_seconds: int = 600
     # Max seconds /gateway/v1/images/generations blocks waiting for a ComfyUI job before returning.

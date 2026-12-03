@@ -153,6 +153,12 @@ class BaseColabProvider(ABC):
         raise NotImplementedError
 
 
+def _exec_timeout_args() -> List[str]:
+    """`colab exec` gives up after 30 s without output by default. Installing packages or downloading
+    model weights is routinely silent for longer, so the limit is set explicitly (0 = no limit)."""
+    return ["--timeout", str(max(0, int(get_settings().colab_exec_idle_timeout_seconds)))]
+
+
 class RealColabCLIProvider(BaseColabProvider):
     """Wraps google-colab-cli with strict per-account ADC & session config isolation."""
 
@@ -220,9 +226,10 @@ class RealColabCLIProvider(BaseColabProvider):
                 "new",
                 "-s",
                 session_name,
-                "--gpu",
-                gpu_type,
             ]
+            # A CPU runtime is requested by omitting --gpu; the CLI only accepts accelerator names.
+            if (gpu_type or "").strip().upper() not in ("", "CPU", "NONE"):
+                base_cmd += ["--gpu", gpu_type]
             cmd = list(base_cmd)
             if high_mem:
                 cmd.append("--high-mem")
@@ -370,6 +377,7 @@ class RealColabCLIProvider(BaseColabProvider):
                 session_name,
                 "-f",
                 str(notebook_path),
+                *_exec_timeout_args(),
             ]
             await on_log(
                 f"[colab-cli] Executing patched notebook '{notebook_path.name}' on session '{session_name}'..."
@@ -437,6 +445,7 @@ class RealColabCLIProvider(BaseColabProvider):
                 "exec",
                 "-s",
                 session_name,
+                *_exec_timeout_args(),
             ]
             await on_log(
                 f"[colab-cli] Executing ad-hoc code ({len(code)} chars) on session '{session_name}'..."

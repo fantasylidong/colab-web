@@ -247,7 +247,8 @@ curl http://127.0.0.1:8000/gateway/v1/chat/completions \
 
 **自动唤醒的行为**
 
-- 机器停着：请求会触发开机，并最多等待 180 秒。大模型首次加载往往更久，超时会返回 504，稍后重试即可（机器仍在继续启动）。
+- 机器停着：请求会触发开机，并在这一次请求里最多等待 540 秒（`GATEWAY_WAKE_TIMEOUT_SECONDS`）。
+- 等待期间机器还没就绪：返回 503 并带 `Retry-After: 30`，机器继续启动。OpenAI 和 Anthropic 的官方 SDK 遇到这种响应会自动重试，所以大模型首次加载较慢时，调用方通常不需要做任何处理。
 - 机器正在启动或排队抢卡：请求会等待这一次启动，不会再开第二台。
 - 对话需要挂载 Drive：无法无人值守授权，返回 409，需要先在 WebUI 里手动启动一次。
 - 关闭了自动唤醒：返回 503。
@@ -495,7 +496,7 @@ curl http://127.0.0.1:8000/gateway/proxy/<实例名>/api/tags \
 4. 选音频格式和语速，点「生成语音」。机器停着时会自动开机，页面会提示需要等几分钟。
 5. 结果出现在右侧，可以试听、下载、删除。
 
-音频只保存在当前页面里，最多 20 条，刷新后清空，需要的请及时下载。
+生成的音频保存在服务端（`data/speech/`），刷新页面或换一台设备登录都还在。最多保留最近 200 条，更早的会自动清理。
 
 ### 7. 创作工坊与图库
 
@@ -510,31 +511,40 @@ curl http://127.0.0.1:8000/gateway/proxy/<实例名>/api/tags \
 
 #### 工作流在真实 ComfyUI 上怎么跑
 
-内置工作流只保存参数预设，本身不带节点图。任务派发到真实 ComfyUI 时，按以下顺序取得可执行的节点图：
+任务派发到真实 ComfyUI 时，按以下顺序取得可执行的节点图，取到即止：
 
-1. **工作流自带的节点图**：在「工作流库」里点某个工作流的「导入节点图」，粘贴 ComfyUI 编辑器「保存」的 JSON，或「导出 (API)」的 JSON，两种都可以。
-2. **ComfyUI 机器上的同引擎工作流文件**：视频工作站笔记会把官方模板同步到 ComfyUI 的工作流目录，内置工作流按文件名自动匹配：
+1. **工作流自带的节点图**。在「工作流库」里点某个工作流的「导入节点图」，粘贴 ComfyUI 编辑器「保存」的 JSON，或「导出 (API)」的 JSON，两种都可以。
+2. **那台 ComfyUI 上已保存的工作流文件**。视频工作站笔记会把官方模板同步到 ComfyUI 的工作流目录，并按已下载的模型改好文件名，所以优先用它。
+3. **ComfyUI 自带的官方模板**。
+4. **已安装节点包自带的示例工作流**。
 
-| 内置工作流 | 匹配的工作流文件 |
-| --- | --- |
-| `wan22-t2v-14b` | `01_Wan2.2_14B_T2V_PRO6000.json` |
-| `ltx25-av-22b` | `04_LTX2.5_T2V_AudioVideo.json` |
-| `hunyuan15-720p` | `06_Hunyuan1.5_720p_T2V_PRO6000.json` |
-| `minimax-h3-fl2va-t2v` | `08_MiniMaxH3_T2V_AudioVideo.json` |
-| `minimax-h3-continue` | `10_MiniMaxH3_I2V_Continuation.json` |
-| `minimax-h3-ref2va` | `11_MiniMaxH3_R2V_Reference.json` |
-| `minimax-h3-2k-regen` | `12_MiniMaxH3_OpenRegenerate2K_IC.json` |
+内置工作流与它们要找的工作流：
 
-`moss-image-sft`、`sdxl-inpaint`、`seedvr2-upscale` 没有对应的官方模板，需要先导入节点图才能在真实 ComfyUI 上运行。「工作流库」里每张卡片都会标明它的节点图来源。
+| 内置工作流 | 已保存的文件名（第 2 步） | 官方模板 / 节点包示例（第 3、4 步） |
+| --- | --- | --- |
+| `wan22-t2v-14b` | `01_Wan2.2_14B_T2V_PRO6000.json` | `video_wan2_2_14B_t2v` |
+| `ltx25-av-22b` | `04_LTX2.5_T2V_AudioVideo.json` | `video_ltx2_5_t2v` |
+| `hunyuan15-720p` | `06_Hunyuan1.5_720p_T2V_PRO6000.json` | `video_hunyuan_video_1.5_720p_t2v` |
+| `minimax-h3-fl2va-t2v` | `08_MiniMaxH3_T2V_AudioVideo.json` | `video_minimax_h3_t2v` |
+| `minimax-h3-continue` | `10_MiniMaxH3_I2V_Continuation.json` | `video_minimax_h3_i2v_continuation` |
+| `minimax-h3-ref2va` | `11_MiniMaxH3_R2V_Reference.json` | `video_minimax_h3_r2v` |
+| `minimax-h3-2k-regen` | `12_MiniMaxH3_OpenRegenerate2K_IC.json` | `open_h3_regenerate_2k_ic`（节点包示例） |
+| `moss-image-sft` | — | `image_moss_image_t2i`；选 Base 变体时用 `image_moss_image_base_t2i` |
+| `seedvr2-upscale` | — | `utility_seedvr2_video_upscale` |
+| `sdxl-inpaint` | — | 内置节点图（仅用 ComfyUI 核心节点） |
 
-编辑器格式的工作流（包括子图、旁路和静音节点）会在派发时按那台 ComfyUI 的节点定义转换成可执行格式，然后自动填入任务参数：
+`sdxl-inpaint` 的内置节点图默认加载 `sd_xl_base_1.0.safetensors`。用别的模型时，在任务里加 `"node_overrides": {"1.ckpt_name": "你的模型.safetensors"}`。官方模板里写的是模板默认的模型文件名，和你下载的不一致时，ComfyUI 会报出是哪个节点缺哪个文件。
+
+「工作流库」里每张卡片都会标明它的节点图来源。编辑器格式的工作流（包括子图、旁路和静音节点）会在派发时按那台 ComfyUI 的节点定义转换成可执行格式，然后自动填入任务参数：
 
 | 参数 | 填入方式 |
 | --- | --- |
 | 提示词、反向提示词 | 按节点连到采样器的 `positive` / `negative` 输入来识别，不依赖节点标题 |
 | 种子、宽高、帧数 | 写到对应节点。输入由常量节点提供时改常量；由分辨率选择器或数学节点算出时，直接替换为指定值 |
 | 步数 | 只在是固定值时覆盖。由工作流内部开关或分段逻辑决定的步数不会被改动 |
+| CFG、重绘幅度、蒙版扩边、采样器、调度器 | 只写入内置节点图。官方模板保留它自己调好的数值 |
 | 参考图、参考视频 | 上传到 ComfyUI，并按顺序接到工作流里的 `LoadImage` / `LoadVideo` 节点 |
+| 蒙版 | 上传到 ComfyUI，接到 `LoadImageMask` 节点，或标题里带 mask / 蒙版 的 `LoadImage` 节点。工作流里没有这样的节点时，任务记录里会注明蒙版未使用 |
 
 需要改其他节点时用 `node_overrides`，键是「节点编号.输入名」，子图里的节点编号形如 `子图实例:节点`：
 
@@ -714,6 +724,8 @@ python templates/station/build_notebooks.py
 | `EXTRA_NOTEBOOKS_DIRS` | 空 | 额外的笔记目录，逗号分隔，不递归 |
 | `DEFAULT_IDLE_TIMEOUT_MINUTES` | `25` | 默认的空闲停机时间，`0` 表示不自动停机 |
 | `RUNTIME_BOOT_TIMEOUT_SECONDS` | `900` | 等待机器启动的最长时间 |
+| `GATEWAY_WAKE_TIMEOUT_SECONDS` | `540` | 一次网关请求等待机器开机的最长时间，超过后返回可重试的 503 |
+| `COLAB_EXEC_IDLE_TIMEOUT_SECONDS` | `0` | 执行笔记时允许多久没有任何输出，`0` 表示不限。装依赖、下模型时常常几分钟没有输出 |
 | `GATEWAY_UPSTREAM_TIMEOUT_SECONDS` | `600` | 网关等待上游响应的最长时间 |
 | `GATEWAY_IMAGE_WAIT_SECONDS` | `300` | 生图接口同步等待 ComfyUI 出图的最长时间 |
 | `WATCHDOG_INTERVAL_SECONDS` | `30` | 空闲检查的间隔 |
@@ -757,11 +769,8 @@ cd ../backend && python -m pytest
 ## 已知限制
 
 - Ollama、Speaches、Infinity、Xinference 四个工作站笔记的安装和启动命令按各项目的官方文档编写，已通过本机流程和模拟测试，但尚未在真实的 Colab GPU 上逐一验证。
-- 创作工坊在真实 ComfyUI 上运行时，蒙版还不会上传；`moss-image-sft`、`sdxl-inpaint`、`seedvr2-upscale` 需要自行导入节点图。
-- 编辑器格式工作流的转换依赖那台 ComfyUI 的节点定义。使用了特殊自定义控件的节点可能需要改用「导出 (API)」的 JSON。
-- 自动唤醒最多等待 180 秒。大模型首次加载超过这个时间时请求会超时，机器继续启动，重试即可。
-- 语音生成页面的音频只保存在浏览器当前页面里。
-- 计算单元消耗是按费率表估算的，以 Google 的实际计费为准。
+- 编辑器格式工作流的转换依赖那台 ComfyUI 的节点定义。节点包如果用了非标准的自定义控件，转换出的参数可能错位；这时 ComfyUI 会报出具体节点，改用「导出 (API)」的 JSON 导入即可。
+- 页面上的计算单元消耗是按费率表估算的，Google 不提供实时计费接口，以实际账单为准。
 
 ---
 

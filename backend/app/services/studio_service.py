@@ -205,6 +205,9 @@ BUILTIN_WORKFLOWS: List[Dict[str, Any]] = [
     },
     {
         "slug": "moss-image-sft",
+        "comfy_templates": ["image_moss_image_t2i.json"],
+        # The Base variant has its own official template.
+        "comfy_templates_by_param": {"moss_variant": {"base": ["image_moss_image_base_t2i.json"]}},
         "name": "MOSS Image · 插画与可视化坐标排版（Base / SFT）",
         "category": "image",
         "engine_family": "moss",
@@ -224,6 +227,7 @@ BUILTIN_WORKFLOWS: List[Dict[str, Any]] = [
     },
     {
         "slug": "sdxl-inpaint",
+        "graph": "sdxl_inpaint",
         "name": "SDXL / MOSS · 局部涂鸦蒙版重绘 (Inpaint)",
         "category": "inpaint",
         "engine_family": "sdxl",
@@ -241,6 +245,7 @@ BUILTIN_WORKFLOWS: List[Dict[str, Any]] = [
     },
     {
         "slug": "seedvr2-upscale",
+        "comfy_templates": ["utility_seedvr2_video_upscale.json"],
         "name": "SeedVR2 · AI 单图 / 视频超分精修",
         "category": "upscale",
         "engine_family": "seedvr2",
@@ -266,11 +271,101 @@ SEEDVR2_PRESETS: Dict[str, Dict[str, Any]] = {
 }
 
 
-# Built-in workflows do not embed a graph. On a real ComfyUI they run the workflow file of the same
-# engine found in that machine's saved workflows (the video station notebook syncs the official
-# templates there under these names; the second name is the upstream template's own file name).
+# Most built-in workflows do not embed a graph. On a real ComfyUI they run the workflow of the same
+# engine found on that machine: a saved workflow file (the video station notebook syncs the official
+# templates there under the first name), ComfyUI's bundled official template, or an example workflow
+# shipped by a custom-node pack (matched by the upstream file name).
 COMFY_TEMPLATE_CANDIDATES: Dict[str, List[str]] = {
     meta["slug"]: list(meta["comfy_templates"]) for meta in BUILTIN_WORKFLOWS if meta.get("comfy_templates")
+}
+_TEMPLATES_BY_PARAM: Dict[str, Dict[str, Dict[str, List[str]]]] = {
+    meta["slug"]: meta["comfy_templates_by_param"]
+    for meta in BUILTIN_WORKFLOWS
+    if meta.get("comfy_templates_by_param")
+}
+
+
+def template_candidates(slug: str, snap: Optional[Dict[str, Any]] = None) -> List[str]:
+    """Workflow file names to look for on the ComfyUI machine, most specific first."""
+    names: List[str] = []
+    for param, by_value in _TEMPLATES_BY_PARAM.get(slug, {}).items():
+        names.extend(by_value.get(str((snap or {}).get(param) or "").lower(), []))
+    names.extend(COMFY_TEMPLATE_CANDIDATES.get(slug, []))
+    return list(dict.fromkeys(names))
+
+
+# Runnable graphs made only of ComfyUI core nodes, for presets that have no official template.
+# Model file names are the upstream defaults; change them with node_overrides if yours differ.
+EMBEDDED_GRAPHS: Dict[str, Dict[str, Any]] = {
+    "sdxl_inpaint": {
+        "1": {
+            "class_type": "CheckpointLoaderSimple",
+            "_meta": {"title": "Checkpoint"},
+            "inputs": {"ckpt_name": "sd_xl_base_1.0.safetensors"},
+        },
+        "2": {
+            "class_type": "LoadImage",
+            "_meta": {"title": "Source Image"},
+            "inputs": {"image": "source.png"},
+        },
+        "3": {
+            "class_type": "LoadImageMask",
+            "_meta": {"title": "Inpaint Mask"},
+            # The mask editor exports white strokes on black, so any colour channel carries the mask.
+            "inputs": {"image": "mask.png", "channel": "red"},
+        },
+        "4": {
+            "class_type": "CLIPTextEncode",
+            "_meta": {"title": "Positive Prompt"},
+            "inputs": {"text": "", "clip": ["1", 1]},
+        },
+        "5": {
+            "class_type": "CLIPTextEncode",
+            "_meta": {"title": "Negative Prompt"},
+            "inputs": {"text": "", "clip": ["1", 1]},
+        },
+        "6": {
+            "class_type": "VAEEncodeForInpaint",
+            "_meta": {"title": "Encode For Inpaint"},
+            "inputs": {"pixels": ["2", 0], "vae": ["1", 2], "mask": ["3", 0], "grow_mask_by": 12},
+        },
+        "7": {
+            "class_type": "KSampler",
+            "_meta": {"title": "KSampler"},
+            "inputs": {
+                "model": ["1", 0],
+                "seed": 0,
+                "steps": 26,
+                "cfg": 5.5,
+                "sampler_name": "dpmpp_2m",
+                "scheduler": "karras",
+                "positive": ["4", 0],
+                "negative": ["5", 0],
+                "latent_image": ["6", 0],
+                "denoise": 0.65,
+            },
+        },
+        "8": {
+            "class_type": "VAEDecode",
+            "_meta": {"title": "Decode"},
+            "inputs": {"samples": ["7", 0], "vae": ["1", 2]},
+        },
+        "9": {
+            "class_type": "SaveImage",
+            "_meta": {"title": "Save"},
+            "inputs": {"images": ["8", 0], "filename_prefix": "studio/inpaint"},
+        },
+    },
+}
+
+# Snapshot parameters written onto embedded graphs as plain node inputs (snapshot key -> input name).
+# Official templates keep their own tuned values for these; use node_overrides to change them there.
+_EMBEDDED_EXTRA_INPUTS = {
+    "cfg": "cfg",
+    "denoise": "denoise",
+    "grow_mask_by": "grow_mask_by",
+    "sampler": "sampler_name",
+    "scheduler": "scheduler",
 }
 
 _IMAGE_LOADER_INPUTS = {"LoadImage": "image", "LoadImageMask": "image"}
@@ -292,6 +387,8 @@ def _safe_json_loads(raw: str, fallback: Any) -> Any:
 
 
 def _build_default_graph_for_workflow(meta: Dict[str, Any]) -> Dict[str, Any]:
+    if meta.get("graph"):
+        return copy.deepcopy(EMBEDDED_GRAPHS[meta["graph"]])
     g = copy.deepcopy(DEFAULT_MOCK_WORKFLOW_GRAPH)
     defaults = meta.get("default_params") or {}
     if defaults.get("width"):
@@ -734,11 +831,37 @@ def _render_mock_svg_artifact(
 class StudioService:
     """Creative Studio service: workflows, snapshot task queue, offline gallery, ZIP export, OpenAI image bridge."""
 
+    def __init__(self) -> None:
+        self._embedded_graphs_synced = False
+
     async def ensure_seeded(self, db: AsyncSession) -> None:
         wf_count = (await db.execute(select(func.count(StudioWorkflow.id)))).scalar_one() or 0
         proj_count = (await db.execute(select(func.count(StudioProject.id)))).scalar_one() or 0
         if wf_count == 0 or proj_count == 0:
             await self.seed_defaults(db)
+        if not self._embedded_graphs_synced:
+            await self._sync_embedded_graphs(db)
+            self._embedded_graphs_synced = True
+
+    async def _sync_embedded_graphs(self, db: AsyncSession) -> None:
+        """Give built-in presets seeded by an older version their embedded graph, unless the user
+        has imported a node graph of their own for them."""
+        changed = False
+        for meta in BUILTIN_WORKFLOWS:
+            if not meta.get("graph"):
+                continue
+            wf = (
+                await db.execute(select(StudioWorkflow).where(StudioWorkflow.slug == meta["slug"]))
+            ).scalar_one_or_none()
+            if wf is None or not wf.is_builtin:
+                continue
+            stored = _safe_json_loads(wf.workflow_json, {})
+            if graph_is_executable(stored) or is_ui_workflow(stored):
+                continue
+            wf.workflow_json = json.dumps(_build_default_graph_for_workflow(meta), ensure_ascii=False)
+            changed = True
+        if changed:
+            await db.commit()
 
     async def seed_defaults(self, db: AsyncSession) -> None:
         # Ensure default project
@@ -785,7 +908,7 @@ class StudioService:
             if isinstance(item, dict) and item.get("name")
         ]
         graph = _safe_json_loads(wf.workflow_json, {})
-        templates = COMFY_TEMPLATE_CANDIDATES.get(wf.slug, [])
+        templates = template_candidates(wf.slug)
         if graph_is_executable(graph):
             graph_source = "api"
         elif is_ui_workflow(graph):
@@ -959,6 +1082,9 @@ class StudioService:
             height=aligned_params.get("height"),
             frames=aligned_params.get("frames"),
             node_overrides=req.node_overrides,
+            extra_inputs={
+                input_name: aligned_params.get(key) for key, input_name in _EMBEDDED_EXTRA_INPUTS.items()
+            },
         )
         if aligned_params.get("loras"):
             patched_graph, _ = apply_loras_to_graph(patched_graph, aligned_params["loras"])
@@ -1129,20 +1255,20 @@ class StudioService:
             raw = source
             notes.append("使用创作工坊中导入的编辑器格式工作流，派发时已自动转换为可执行格式")
         else:
-            candidates = COMFY_TEMPLATE_CANDIDATES.get(task.workflow_slug, [])
-            path = await comfyui_service.find_workflow_file(rt, candidates) if candidates else None
-            if path is None:
+            candidates = template_candidates(task.workflow_slug, snap)
+            found = await comfyui_service.find_workflow(rt, candidates)
+            if found is None:
                 hint = (
                     f"或把该引擎的工作流以「{candidates[0]}」为文件名保存到这台 ComfyUI 的工作流目录"
                     if candidates
                     else "该工作流没有对应的官方模板"
                 )
                 raise RuntimeError(
-                    f"工作流「{task.workflow_name}」没有可执行的节点图。请在创作工坊「工作流」页点它的"
+                    f"工作流「{task.workflow_name}」没有可执行的节点图。请在创作工坊「工作流库」里点它的"
                     f"「导入节点图」，粘贴 ComfyUI 工作流 JSON（编辑器保存的或 API 格式均可），{hint}。"
                 )
-            raw = await comfyui_service.load_workflow_file(rt, path)
-            notes.append(f"使用 ComfyUI 上的工作流文件「{path}」")
+            raw, origin = found
+            notes.append(f"使用{origin}")
 
         try:
             prompt, warnings = await comfyui_service.to_prompt_graph(rt, raw)
@@ -1179,6 +1305,19 @@ class StudioService:
 
         return prompt, notes
 
+    async def _upload_asset(self, db: AsyncSession, rt: RuntimeInstance, asset_id: str) -> Tuple[Optional[GalleryAsset], str]:
+        """Upload one gallery asset into ComfyUI's input folder -> (asset, name loaders refer to)."""
+        asset = await db.get(GalleryAsset, asset_id)
+        if asset is None:
+            return None, ""
+        if asset.local_path and Path(asset.local_path).is_file():
+            content = Path(asset.local_path).read_bytes()
+        elif asset.remote_url:
+            content = await comfyui_service.download(asset.remote_url)
+        else:
+            return asset, ""
+        return asset, await comfyui_service.upload_input_file(rt, f"{asset.id}_{asset.filename}", content)
+
     async def _attach_reference_media(
         self,
         db: AsyncSession,
@@ -1186,39 +1325,54 @@ class StudioService:
         prompt: Dict[str, Any],
         snap: Dict[str, Any],
     ) -> List[str]:
-        """Upload the task's reference images/videos to ComfyUI and point the loader nodes at them."""
+        """Upload the task's mask and reference images/videos to ComfyUI and point loaders at them."""
         asset_ids = [str(a) for a in (snap.get("reference_asset_ids") or []) if a]
-        if not asset_ids:
+        mask_id = str(snap.get("mask_asset_id") or "")
+        if not asset_ids and not mask_id:
             return []
-        image_slots = [
-            (node_id, _IMAGE_LOADER_INPUTS[node["class_type"]])
-            for node_id, node in prompt.items()
-            if isinstance(node, dict) and node.get("class_type") in _IMAGE_LOADER_INPUTS
-        ]
-        video_slots = [
-            (node_id, _VIDEO_LOADER_INPUTS[node["class_type"]])
-            for node_id, node in prompt.items()
-            if isinstance(node, dict) and node.get("class_type") in _VIDEO_LOADER_INPUTS
-        ]
+
+        def loaders(table: Dict[str, str]) -> List[Tuple[str, str]]:
+            return [
+                (node_id, table[node["class_type"]])
+                for node_id, node in prompt.items()
+                if isinstance(node, dict) and node.get("class_type") in table
+            ]
+
+        def is_mask_node(node_id: str) -> bool:
+            node = prompt[node_id]
+            title = str((node.get("_meta") or {}).get("title") or "").lower()
+            return node.get("class_type") == "LoadImageMask" or "mask" in title or "蒙版" in title
+
+        image_slots = loaders(_IMAGE_LOADER_INPUTS)
+        video_slots = loaders(_VIDEO_LOADER_INPUTS)
+        mask_slots = [slot for slot in image_slots if is_mask_node(slot[0])]
+        image_slots = [slot for slot in image_slots if slot not in mask_slots]
         notes: List[str] = []
+
+        if mask_id:
+            asset, uploaded = await self._upload_asset(db, rt, mask_id)
+            if asset is None or not uploaded:
+                notes.append("蒙版素材不存在或没有可读取的文件，已忽略")
+            elif not mask_slots:
+                notes.append("工作流里没有蒙版加载节点（LoadImageMask，或标题含 mask / 蒙版 的 LoadImage），蒙版未使用")
+            else:
+                node_id, input_name = mask_slots[0]
+                prompt[node_id]["inputs"][input_name] = uploaded
+                notes.append(f"蒙版已上传并接入节点 {node_id}")
+
         unused = 0
         for asset_id in asset_ids:
-            asset = await db.get(GalleryAsset, asset_id)
+            asset, uploaded = await self._upload_asset(db, rt, asset_id)
             if asset is None:
                 notes.append(f"参考素材 {asset_id} 不存在，已忽略")
+                continue
+            if not uploaded:
+                notes.append(f"参考素材「{asset.filename}」没有可读取的文件，已忽略")
                 continue
             slots = video_slots if asset.kind == "video" else image_slots
             if not slots:
                 unused += 1
                 continue
-            if asset.local_path and Path(asset.local_path).is_file():
-                content = Path(asset.local_path).read_bytes()
-            elif asset.remote_url:
-                content = await comfyui_service.download(asset.remote_url)
-            else:
-                notes.append(f"参考素材「{asset.filename}」没有可读取的文件，已忽略")
-                continue
-            uploaded = await comfyui_service.upload_input_file(rt, f"{asset.id}_{asset.filename}", content)
             node_id, input_name = slots.pop(0)
             prompt[node_id]["inputs"][input_name] = uploaded
             notes.append(f"参考素材「{asset.filename}」已上传并接入节点 {node_id}")

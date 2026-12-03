@@ -149,6 +149,8 @@ class FakeComfyUI:
     def __init__(self, workflow_files: Dict[str, Any], object_info: Dict[str, Any]) -> None:
         self.workflow_files = workflow_files
         self.object_info = object_info
+        self.official_templates: Dict[str, Any] = {}  # served at /templates/<name>.json
+        self.pack_examples: Dict[str, Dict[str, Any]] = {}  # node pack -> {workflow name: json}
         self.prompts: List[Dict[str, Any]] = []
         self.uploads: List[str] = []
         self.raw_paths: List[str] = []
@@ -164,6 +166,18 @@ class FakeComfyUI:
             name = path[len("/api/userdata/workflows/") :]
             if name in self.workflow_files:
                 return httpx.Response(200, json=self.workflow_files[name])
+            return httpx.Response(404, json={"error": "not found"})
+        if path.startswith("/templates/") and path.endswith(".json"):
+            name = path[len("/templates/") : -len(".json")]
+            if name in self.official_templates:
+                return httpx.Response(200, json=self.official_templates[name])
+            return httpx.Response(404, json={"error": "not found"})
+        if path == "/workflow_templates":
+            return httpx.Response(200, json={pack: sorted(items) for pack, items in self.pack_examples.items()})
+        if path.startswith("/api/workflow_templates/") and path.endswith(".json"):
+            pack, _, name = path[len("/api/workflow_templates/") : -len(".json")].partition("/")
+            if name in self.pack_examples.get(pack, {}):
+                return httpx.Response(200, json=self.pack_examples[pack][name])
             return httpx.Response(404, json={"error": "not found"})
         if path == "/object_info":
             return httpx.Response(200, json=self.object_info)
@@ -331,13 +345,18 @@ async def test_missing_template_and_missing_nodes_fail_with_actionable_messages(
     assert body["status"] == "failed"
     assert "06_Hunyuan1.5_720p_T2V_PRO6000.json" in body["error_message"]
 
-    # Workflows with no official template at all must be imported by the user.
+    # A workflow with neither a graph nor a template to look for must be given one by the user.
+    await client.post(
+        "/api/studio/workflows",
+        headers=admin_headers,
+        json={"slug": "empty-flow", "name": "空工作流", "category": "custom", "workflow_json": {}},
+    )
     unmapped = await client.post(
         "/api/studio/tasks",
         headers=admin_headers,
-        json={"workflow_slug": "sdxl-inpaint", "prompt": "a cat", "runtime_id": runtime.id},
+        json={"workflow_slug": "empty-flow", "prompt": "a cat", "runtime_id": runtime.id},
     )
-    assert unmapped.json()["status"] == "failed" and "导入" in unmapped.json()["error_message"]
+    assert unmapped.json()["status"] == "failed" and "导入节点图" in unmapped.json()["error_message"]
 
     # The template exists but this ComfyUI lacks a node pack it needs.
     fake_comfy.object_info = {k: v for k, v in fake_comfy.object_info.items() if k != "ComfyMathExpression"}
@@ -362,7 +381,27 @@ async def test_workflow_graph_source_and_replacement(
     wan = workflows["wan22-t2v-14b"]
     assert wan["graph_source"] == "comfy_template"
     assert wan["comfy_templates"][0] == "01_Wan2.2_14B_T2V_PRO6000.json"
-    inpaint = workflows["sdxl-inpaint"]
+    # Every built-in preset now has somewhere to get a runnable graph from.
+    assert {slug: w["graph_source"] for slug, w in workflows.items()} == {
+        "minimax-h3-fl2va-t2v": "comfy_template",
+        "minimax-h3-ref2va": "comfy_template",
+        "minimax-h3-continue": "comfy_template",
+        "minimax-h3-2k-regen": "comfy_template",
+        "wan22-t2v-14b": "comfy_template",
+        "ltx25-av-22b": "comfy_template",
+        "hunyuan15-720p": "comfy_template",
+        "moss-image-sft": "comfy_template",
+        "seedvr2-upscale": "comfy_template",
+        "sdxl-inpaint": "api",
+    }
+    assert workflows["moss-image-sft"]["comfy_templates"] == ["image_moss_image_t2i.json"]
+
+    created_empty = await client.post(
+        "/api/studio/workflows",
+        headers=admin_headers,
+        json={"slug": "no-graph-yet", "name": "待导入", "category": "custom", "workflow_json": {}},
+    )
+    inpaint = created_empty.json()
     assert inpaint["graph_source"] == "none" and inpaint["comfy_templates"] == []
 
     graph_url = f"/api/studio/workflows/{inpaint['id']}/graph"
@@ -391,7 +430,7 @@ async def test_workflow_graph_source_and_replacement(
     created = await client.post(
         "/api/studio/tasks",
         headers=admin_headers,
-        json={"workflow_slug": "sdxl-inpaint", "prompt": "a lighthouse", "seed": 77, "runtime_id": runtime.id},
+        json={"workflow_slug": "no-graph-yet", "prompt": "a lighthouse", "seed": 77, "runtime_id": runtime.id},
     )
     assert created.json()["status"] == "completed", created.json()["error_message"]
     sent = fake_comfy.prompts[-1]
@@ -406,3 +445,114 @@ async def test_workflow_graph_source_and_replacement(
         f"/api/studio/workflows/{wan['id']}/graph", headers=admin_headers, json={"workflow_json": {}}
     )
     assert cleared.json()["graph_source"] == "comfy_template"
+
+
+@pytest.mark.asyncio
+async def test_workflows_are_found_in_official_templates_and_node_pack_examples(
+    client: httpx.AsyncClient, admin_headers: Dict[str, str], db_session, test_settings, fake_comfy: FakeComfyUI
+) -> None:
+    """When the machine has no saved copy, ComfyUI's bundled templates and the example workflows of
+    installed node packs are used; the template variant follows the task's parameters."""
+    from .test_comfy_graph import build_workflow
+
+    runtime = await _comfy_runtime(client, admin_headers, db_session)
+    test_settings.colab_provider = "real"
+    fake_comfy.workflow_files = {}
+
+    def tagged(tag: str) -> Dict[str, Any]:
+        workflow = build_workflow()
+        next(n for n in workflow["nodes"] if n["id"] == 20)["widgets_values"][0] = f"out/{tag}"
+        workflow["nodes"] = [n for n in workflow["nodes"] if n["id"] != 50]  # drop the prefix override
+        next(n for n in workflow["nodes"] if n["id"] == 20)["inputs"][1]["link"] = None
+        return workflow
+
+    fake_comfy.official_templates = {
+        "image_moss_image_t2i": tagged("moss-sft"),
+        "image_moss_image_base_t2i": tagged("moss-base"),
+    }
+    fake_comfy.pack_examples = {"ComfyUI-OpenH3Regenerate2KIC": {"open_h3_regenerate_2k_ic": tagged("regen")}}
+
+    async def submit(payload: Dict[str, Any]) -> Dict[str, Any]:
+        resp = await client.post(
+            "/api/studio/tasks", headers=admin_headers, json={"runtime_id": runtime.id, "prompt": "p", **payload}
+        )
+        body = resp.json()
+        assert body["status"] == "completed", body["error_message"]
+        return body
+
+    sft = await submit({"workflow_slug": "moss-image-sft"})
+    assert fake_comfy.prompts[-1]["20"]["inputs"]["filename_prefix"] == "out/moss-sft"
+    assert "官方模板「image_moss_image_t2i」" in " ".join(sft["alignment_notes"])
+
+    await submit({"workflow_slug": "moss-image-sft", "moss_variant": "base"})
+    assert fake_comfy.prompts[-1]["20"]["inputs"]["filename_prefix"] == "out/moss-base"
+
+    regen = await submit({"workflow_slug": "minimax-h3-2k-regen"})
+    assert fake_comfy.prompts[-1]["20"]["inputs"]["filename_prefix"] == "out/regen"
+    assert "ComfyUI-OpenH3Regenerate2KIC" in " ".join(regen["alignment_notes"])
+
+    # A saved copy on the machine still wins over the bundled template.
+    fake_comfy.workflow_files = {"image_moss_image_t2i.json": tagged("saved-copy")}
+    await submit({"workflow_slug": "moss-image-sft"})
+    assert fake_comfy.prompts[-1]["20"]["inputs"]["filename_prefix"] == "out/saved-copy"
+
+
+@pytest.mark.asyncio
+async def test_builtin_inpaint_graph_receives_image_mask_and_parameters(
+    client: httpx.AsyncClient, admin_headers: Dict[str, str], db_session, test_settings, fake_comfy: FakeComfyUI
+) -> None:
+    runtime = await _comfy_runtime(client, admin_headers, db_session)
+    test_settings.colab_provider = "real"
+
+    async def upload(name: str) -> str:
+        resp = await client.post(
+            "/api/studio/gallery/upload",
+            headers=admin_headers,
+            files={"file": (name, b"\x89PNG fake", "image/png")},
+        )
+        return resp.json()["id"]
+
+    source_id, mask_id = await upload("portrait.png"), await upload("mask.png")
+    created = await client.post(
+        "/api/studio/tasks",
+        headers=admin_headers,
+        json={
+            "workflow_slug": "sdxl-inpaint",
+            "prompt": "a hand with five fingers",
+            "negative_prompt": "extra fingers",
+            "runtime_id": runtime.id,
+            "seed": 9,
+            "steps": 30,
+            "cfg": 6.5,
+            "denoise": 0.5,
+            "grow_mask_by": 20,
+            "reference_asset_ids": [source_id],
+            "mask_asset_id": mask_id,
+        },
+    )
+    task = created.json()
+    assert task["status"] == "completed", task["error_message"]
+
+    sent = fake_comfy.prompts[-1]
+    assert sent["4"]["inputs"]["text"] == "a hand with five fingers"
+    assert sent["5"]["inputs"]["text"] == "extra fingers"
+    sampler = sent["7"]["inputs"]
+    assert (sampler["seed"], sampler["steps"], sampler["cfg"], sampler["denoise"]) == (9, 30, 6.5, 0.5)
+    assert sent["6"]["inputs"]["grow_mask_by"] == 20
+    assert sent["6"]["inputs"]["mask"] == ["3", 0]  # wiring is untouched
+
+    # The mask goes to the mask loader and the reference image to the image loader, never swapped.
+    uploads = {name.split("_", 1)[1]: name for name in fake_comfy.uploads}
+    assert sent["3"]["inputs"]["image"] == uploads["mask.png"]
+    assert sent["2"]["inputs"]["image"] == uploads["portrait.png"]
+    notes = " ".join(task["alignment_notes"])
+    assert "蒙版已上传并接入节点 3" in notes and "portrait.png" in notes
+
+    # A mask sent to a workflow that has nowhere to put it is reported, not silently dropped.
+    no_slot = await client.post(
+        "/api/studio/tasks",
+        headers=admin_headers,
+        json={"workflow_slug": "wan22-t2v-14b", "prompt": "p", "runtime_id": runtime.id, "mask_asset_id": mask_id},
+    )
+    assert no_slot.json()["status"] == "completed"
+    assert "蒙版未使用" in " ".join(no_slot.json()["alignment_notes"])

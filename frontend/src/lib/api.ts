@@ -54,6 +54,7 @@ import type {
   SavedSecretResponse,
   SavedSecretRevealResponse,
   SavedSecretUpdateRequest,
+  SpeechClipResponse,
   StudioProjectCreateRequest,
   StudioProjectResponse,
   StudioTaskCreateRequest,
@@ -228,6 +229,16 @@ export function buildGalleryMediaUrl(assetId: string): string {
   return `/api/studio/gallery/${encodeURIComponent(assetId)}/media${query}`;
 }
 
+/** URL an <audio> element or download link can load directly (carries the admin token). */
+export function buildSpeechAudioUrl(clipId: string, download = false): string {
+  const params = new URLSearchParams();
+  const token = getToken();
+  if (token) params.set('token', token);
+  if (download) params.set('download', 'true');
+  const query = params.toString();
+  return `/api/speech/clips/${encodeURIComponent(clipId)}/audio${query ? `?${query}` : ''}`;
+}
+
 export const api = {
   // Health
   health: () => request<HealthResponse>('/api/health', { skipAuth: true }),
@@ -380,6 +391,9 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(data),
     }),
+  listSpeechClips: (limit = 50) => request<SpeechClipResponse[]>(`/api/speech/clips?limit=${limit}`),
+  deleteSpeechClip: (id: string) =>
+    request<unknown>(`/api/speech/clips/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   listConversationApiKeys: (id: string) =>
     request<VirtualApiKeyResponse[]>(`/api/conversations/${encodeURIComponent(id)}/api-keys`),
   createConversationApiKey: (id: string, data: VirtualApiKeyCreateRequest) =>

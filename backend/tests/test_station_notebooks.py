@@ -337,3 +337,45 @@ def test_universal_launcher_runs_end_to_end(tmp_path: Path, monkeypatch, test_se
 
     assert cw.http_request(f"http://127.0.0.1:{port}/", headers=cw.auth_headers(api_key))[0] == 0
     assert not cw.pid_alive(state["pids"]["proxy"])
+
+
+@pytest.mark.asyncio
+async def test_real_cli_commands_for_cpu_runtimes_and_long_silent_cells(test_settings, monkeypatch, tmp_path) -> None:
+    """The colab CLI takes no --gpu for a CPU runtime, and its `exec` aborts after 30 s without
+    output unless a timeout is passed, which package installs and model downloads routinely exceed."""
+    from contextlib import asynccontextmanager
+
+    from app.services.colab_provider import RealColabCLIProvider
+
+    provider = RealColabCLIProvider()
+    commands = []
+
+    @asynccontextmanager
+    async def fake_env(_account):
+        yield "colab", tmp_path / "sessions.json", {}
+
+    async def fake_run(cmd, _env, _on_log):
+        commands.append(list(cmd))
+        return 0, []
+
+    async def on_log(_line: str) -> None:
+        return None
+
+    monkeypatch.setattr(provider, "_isolated_cli_env", fake_env)
+    monkeypatch.setattr(provider, "_run_streaming", fake_run)
+    account = type("Account", (), {"name": "acct-cli", "id": "a1"})()
+
+    await provider.create_session(account=account, session_name="s-cpu", gpu_type="CPU", high_mem=False, on_log=on_log)
+    await provider.create_session(account=account, session_name="s-gpu", gpu_type="T4", high_mem=True, on_log=on_log)
+    assert "--gpu" not in commands[0]
+    assert commands[1][commands[1].index("--gpu") + 1] == "T4" and "--high-mem" in commands[1]
+
+    notebook = tmp_path / "nb.ipynb"
+    notebook.write_text("{}", encoding="utf-8")
+    await provider.exec_notebook(account=account, session_name="s-gpu", notebook_path=notebook, on_log=on_log)
+    exec_cmd = commands[2]
+    assert exec_cmd[exec_cmd.index("--timeout") + 1] == "0"  # no idle limit by default
+
+    test_settings.colab_exec_idle_timeout_seconds = 900
+    await provider.exec_notebook(account=account, session_name="s-gpu", notebook_path=notebook, on_log=on_log)
+    assert commands[3][commands[3].index("--timeout") + 1] == "900"

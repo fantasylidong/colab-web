@@ -12,10 +12,16 @@ from fastapi import HTTPException, status
 from fastapi.responses import Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..models import Conversation, RuntimeInstance
+from pathlib import Path
+
+from sqlalchemy import select
+
+from ..config import get_settings
+from ..models import Conversation, RuntimeInstance, SpeechClip
 from ..schemas import (
     ConversationSpeechOptionsResponse,
     ConversationSpeechRequest,
+    SpeechClipResponse,
     SpeechModelOption,
     SpeechVoiceOption,
 )
@@ -24,6 +30,21 @@ from .gateway_service import UpstreamResponseError, gateway_service
 from .notebook_engine import notebook_engine
 
 SPEECH_FORMATS = ["mp3", "wav", "flac", "pcm"]
+MAX_SAVED_CLIPS = 200
+_MIME_EXTENSIONS = {
+    "audio/mpeg": "mp3",
+    "audio/mp3": "mp3",
+    "audio/wav": "wav",
+    "audio/x-wav": "wav",
+    "audio/wave": "wav",
+    "audio/flac": "flac",
+    "audio/x-flac": "flac",
+    "audio/ogg": "ogg",
+    "audio/opus": "opus",
+    "audio/aac": "aac",
+    "audio/pcm": "pcm",
+    "audio/l16": "pcm",
+}
 
 # Voices bundled with Kokoro v1.0 (the Speaches station's default TTS model). The first letter of a
 # voice is its language and the second its gender; the language of the voice decides how text is read.
@@ -150,12 +171,93 @@ def _readable_upstream_error(exc: UpstreamResponseError) -> str:
     return f"语音服务返回错误（HTTP {exc.status_code}）：{message}"
 
 
+def _speech_dir() -> Path:
+    path = get_settings().data_dir / "speech"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+async def _save_clip(
+    db: AsyncSession,
+    conversation: Conversation,
+    req: ConversationSpeechRequest,
+    model: str,
+    audio: bytes,
+    mime_type: str,
+) -> SpeechClip:
+    mime = (mime_type or "").split(";")[0].strip().lower()
+    extension = _MIME_EXTENSIONS.get(mime, req.response_format)
+    clip = SpeechClip(
+        conversation_id=conversation.id,
+        account_id=conversation.account_id,
+        text=req.input,
+        voice=req.voice.strip(),
+        model=model,
+        mime_type=mime or "application/octet-stream",
+        extension=extension,
+        file_size_bytes=len(audio),
+    )
+    db.add(clip)
+    await db.flush()
+    path = _speech_dir() / f"{clip.id}.{extension}"
+    path.write_bytes(audio)
+    clip.file_path = str(path)
+
+    # Keep disk use bounded: drop the oldest clips beyond the cap.
+    stale = (
+        await db.execute(select(SpeechClip).order_by(SpeechClip.created_at.desc()).offset(MAX_SAVED_CLIPS))
+    ).scalars().all()
+    for old in stale:
+        _remove_file(old)
+        await db.delete(old)
+    await db.commit()
+    await db.refresh(clip)
+    return clip
+
+
+def _remove_file(clip: SpeechClip) -> None:
+    try:
+        if clip.file_path:
+            Path(clip.file_path).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+async def to_clip_response(db: AsyncSession, clip: SpeechClip) -> SpeechClipResponse:
+    conversation = await db.get(Conversation, clip.conversation_id) if clip.conversation_id else None
+    return SpeechClipResponse(
+        id=clip.id,
+        conversation_id=clip.conversation_id,
+        conversation_title=conversation.title if conversation else "",
+        text=clip.text,
+        voice=clip.voice,
+        model=clip.model,
+        mime_type=clip.mime_type,
+        extension=clip.extension,
+        file_size_bytes=clip.file_size_bytes,
+        created_at=clip.created_at,
+    )
+
+
+async def list_clips(db: AsyncSession, limit: int = 50) -> List[SpeechClipResponse]:
+    clips = (
+        await db.execute(select(SpeechClip).order_by(SpeechClip.created_at.desc()).limit(limit))
+    ).scalars().all()
+    return [await to_clip_response(db, clip) for clip in clips]
+
+
+async def delete_clip(db: AsyncSession, clip: SpeechClip) -> None:
+    _remove_file(clip)
+    await db.delete(clip)
+    await db.commit()
+
+
 async def synthesize_speech(
     db: AsyncSession,
     conversation: Conversation,
     req: ConversationSpeechRequest,
 ) -> Response:
-    """Wake the conversation's runtime if needed and return the synthesized audio."""
+    """Wake the conversation's runtime if needed, synthesize the audio, save it and return it."""
     service_type, _capabilities = _notebook_meta(conversation)
     runtime, auto_woke = await gateway_service.ensure_conversation_runtime(db, conversation)
     headers = {
@@ -175,22 +277,31 @@ async def synthesize_speech(
         payload["voice"] = req.voice.strip()
 
     if gateway_service.is_mock() or not gateway_service.resolve_upstream_url(runtime):
-        return Response(content=mock_wav(req.input), media_type="audio/wav", headers=headers)
+        audio, mime_type = mock_wav(req.input), "audio/wav"
+    else:
+        try:
+            upstream = await gateway_service.passthrough(
+                db,
+                conversation,
+                runtime,
+                method="POST",
+                candidate_paths=["/v1/audio/speech"],
+                body=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                content_type="application/json",
+                query="",
+                trace_headers=headers,
+            )
+        except UpstreamResponseError as exc:
+            # An upstream 401/403 concerns the runtime's service key, not the admin session: it must
+            # not reach the WebUI as an authentication failure of its own.
+            code = exc.status_code if exc.status_code not in (401, 403) else status.HTTP_502_BAD_GATEWAY
+            raise HTTPException(status_code=code, detail=_readable_upstream_error(exc)) from exc
+        # The whole clip is needed to store it, so the stream is collected here.
+        audio = b"".join([chunk async for chunk in upstream.body_iterator])
+        mime_type = upstream.media_type or "application/octet-stream"
+        if not audio:
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="语音服务返回了空的音频")
 
-    try:
-        return await gateway_service.passthrough(
-            db,
-            conversation,
-            runtime,
-            method="POST",
-            candidate_paths=["/v1/audio/speech"],
-            body=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            content_type="application/json",
-            query="",
-            trace_headers=headers,
-        )
-    except UpstreamResponseError as exc:
-        # An upstream 401/403 concerns the runtime's service key, not the admin session: it must not
-        # reach the WebUI as an authentication failure of its own.
-        code = exc.status_code if exc.status_code not in (401, 403) else status.HTTP_502_BAD_GATEWAY
-        raise HTTPException(status_code=code, detail=_readable_upstream_error(exc)) from exc
+    clip = await _save_clip(db, conversation, req, model, audio, mime_type)
+    headers["X-Speech-Clip-Id"] = clip.id
+    return Response(content=audio, media_type=mime_type, headers=headers)

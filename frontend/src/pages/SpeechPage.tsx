@@ -1,6 +1,6 @@
-import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useState } from 'react';
 import { AudioLines, Download, Loader2, Trash2 } from 'lucide-react';
-import { api } from '../lib/api';
+import { api, buildSpeechAudioUrl } from '../lib/api';
 import { formatDateTime } from '../lib/format';
 import { StatusBadge } from '../components/StatusBadge';
 import type {
@@ -8,6 +8,7 @@ import type {
   ConversationSpeechOptionsResponse,
   NavTab,
   NotebookInfo,
+  SpeechClipResponse,
   SpeechVoiceOption,
 } from '../types/api';
 
@@ -17,21 +18,6 @@ interface SpeechPageProps {
   onNavigate: (tab: NavTab) => void;
 }
 
-interface SpeechClip {
-  id: string;
-  url: string;
-  text: string;
-  voice: string;
-  model: string;
-  extension: string;
-  playable: boolean;
-  bytes: number;
-  seconds: number;
-  autoWoke: boolean;
-  createdAt: string;
-}
-
-const MAX_CLIPS = 20;
 const MAX_TEXT_LENGTH = 20000;
 
 const LANGUAGE_LABELS: Record<string, string> = {
@@ -53,18 +39,6 @@ const FORMAT_LABELS: Record<string, string> = {
   pcm: 'PCM（原始数据）',
 };
 
-const MIME_EXTENSIONS: Record<string, string> = {
-  'audio/mpeg': 'mp3',
-  'audio/mp3': 'mp3',
-  'audio/wav': 'wav',
-  'audio/x-wav': 'wav',
-  'audio/wave': 'wav',
-  'audio/flac': 'flac',
-  'audio/ogg': 'ogg',
-  'audio/opus': 'opus',
-  'audio/aac': 'aac',
-};
-
 function languageLabel(code: string): string {
   return LANGUAGE_LABELS[code] ?? code;
 }
@@ -81,14 +55,6 @@ function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
-}
-
-function timestampSlug(date: Date): string {
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return (
-    `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}` +
-    `-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`
-  );
 }
 
 export const SpeechPage: React.FC<SpeechPageProps> = ({ conversations, notebooks, onNavigate }) => {
@@ -126,7 +92,7 @@ export const SpeechPage: React.FC<SpeechPageProps> = ({ conversations, notebooks
   const [pending, setPending] = useState(false);
   const [statusMessage, setStatusMessage] = useState('');
   const [errorMessage, setErrorMessage] = useState('');
-  const [clips, setClips] = useState<SpeechClip[]>([]);
+  const [clips, setClips] = useState<SpeechClipResponse[]>([]);
 
   const selected = speechConversations.find((c) => c.id === conversationId) ?? null;
   const isRunning = selected?.runtime_status === 'running';
@@ -183,17 +149,29 @@ export const SpeechPage: React.FC<SpeechPageProps> = ({ conversations, notebooks
     selectedVoice.language !== '' &&
     !selectedVoice.language.startsWith('zh');
 
-  // Object URLs keep the audio in memory until revoked.
-  const clipsRef = useRef<SpeechClip[]>([]);
-  clipsRef.current = clips;
-  useEffect(() => () => clipsRef.current.forEach((clip) => URL.revokeObjectURL(clip.url)), []);
-
-  const removeClip = useCallback((id: string) => {
-    setClips((current) => {
-      current.filter((c) => c.id === id).forEach((c) => URL.revokeObjectURL(c.url));
-      return current.filter((c) => c.id !== id);
-    });
+  // Generated clips are stored on the server, so they are still here after a reload.
+  const loadClips = useCallback(async () => {
+    try {
+      setClips(await api.listSpeechClips());
+    } catch {
+      // The list is secondary: a failure here must not block generating speech.
+    }
   }, []);
+  useEffect(() => {
+    void loadClips();
+  }, [loadClips]);
+
+  const removeClip = useCallback(
+    async (id: string) => {
+      try {
+        await api.deleteSpeechClip(id);
+        setClips((current) => current.filter((c) => c.id !== id));
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : String(err));
+      }
+    },
+    []
+  );
 
   const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -207,7 +185,7 @@ export const SpeechPage: React.FC<SpeechPageProps> = ({ conversations, notebooks
     );
     const startedAt = performance.now();
     try {
-      const { blob, headers } = await api.synthesizeConversationSpeech(selected.id, {
+      const { blob } = await api.synthesizeConversationSpeech(selected.id, {
         input: text,
         model: model.trim(),
         voice: voice.trim(),
@@ -215,28 +193,8 @@ export const SpeechPage: React.FC<SpeechPageProps> = ({ conversations, notebooks
         speed,
       });
       const seconds = (performance.now() - startedAt) / 1000;
-      const mime = (blob.type || headers.get('content-type') || '').split(';')[0].trim();
-      const extension = MIME_EXTENSIONS[mime] ?? format;
-      const now = new Date();
-      const clip: SpeechClip = {
-        id: `${now.getTime()}-${Math.random().toString(36).slice(2, 8)}`,
-        url: URL.createObjectURL(blob),
-        text,
-        voice: voice.trim(),
-        model: model.trim(),
-        extension,
-        playable: extension !== 'pcm',
-        bytes: blob.size,
-        seconds,
-        autoWoke: headers.get('X-Colab-Auto-Woke') === 'true',
-        createdAt: now.toISOString(),
-      };
-      setClips((current) => {
-        const next = [clip, ...current];
-        next.slice(MAX_CLIPS).forEach((old) => URL.revokeObjectURL(old.url));
-        return next.slice(0, MAX_CLIPS);
-      });
-      setStatusMessage(`已生成语音（${formatBytes(blob.size)}，用时 ${seconds.toFixed(1)} 秒）。`);
+      await loadClips();
+      setStatusMessage(`已生成语音（${formatBytes(blob.size)}，用时 ${seconds.toFixed(1)} 秒），已保存到右侧列表。`);
     } catch (err) {
       setStatusMessage('');
       setErrorMessage(err instanceof Error ? err.message : String(err));
@@ -498,63 +456,66 @@ export const SpeechPage: React.FC<SpeechPageProps> = ({ conversations, notebooks
       <section aria-label="生成结果" className="console-card flex min-h-0 flex-col p-5">
         <div className="flex items-baseline justify-between gap-2">
           <h3 className="text-sm font-semibold text-slate-100">生成结果</h3>
-          <span className="text-xs text-slate-500">
-            {clips.length > 0 ? `本次打开页面共 ${clips.length} 条，最多保留 ${MAX_CLIPS} 条` : ''}
-          </span>
+          <span className="text-xs text-slate-500">{clips.length > 0 ? `共 ${clips.length} 条` : ''}</span>
         </div>
         {clips.length === 0 ? (
           <p className="mt-6 text-center text-xs leading-relaxed text-slate-500">
-            生成的音频会出现在这里，可以直接试听和下载。
-            <br />
-            音频只保存在当前页面里，刷新后会清空，需要的请及时下载。
+            生成的音频会保存在这里，可以随时试听和下载。
           </p>
         ) : (
           <ul className="mt-4 space-y-3 overflow-y-auto">
-            {clips.map((clip) => {
-              const filename = `speech-${timestampSlug(new Date(clip.createdAt))}.${clip.extension}`;
-              return (
-                <li key={clip.id} className="rounded-lg border border-hairline bg-well/60 p-3">
-                  <p className="line-clamp-3 text-xs leading-relaxed text-slate-200">{clip.text}</p>
-                  <p className="mt-1.5 font-mono text-[11px] text-slate-500">
-                    {[
-                      clip.voice || '默认音色',
-                      clip.model || '默认模型',
-                      clip.extension.toUpperCase(),
-                      formatBytes(clip.bytes),
-                      `用时 ${clip.seconds.toFixed(1)}s`,
-                      clip.autoWoke ? '含自动开机' : '',
-                    ]
-                      .filter(Boolean)
-                      .join(' · ')}
+            {clips.map((clip) => (
+              <li key={clip.id} className="rounded-lg border border-hairline bg-well/60 p-3">
+                <p className="line-clamp-3 text-xs leading-relaxed text-slate-200">{clip.text}</p>
+                <p className="mt-1.5 font-mono text-[11px] text-slate-500">
+                  {[
+                    clip.voice || '默认音色',
+                    clip.model || '默认模型',
+                    clip.extension.toUpperCase(),
+                    formatBytes(clip.file_size_bytes),
+                    clip.conversation_title,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </p>
+                {clip.extension !== 'pcm' ? (
+                  <audio
+                    controls
+                    preload="none"
+                    src={buildSpeechAudioUrl(clip.id)}
+                    className="mt-2 h-10 w-full"
+                  >
+                    你的浏览器不支持在线播放，请下载后收听。
+                  </audio>
+                ) : (
+                  <p className="mt-2 text-xs text-slate-400">
+                    PCM 是原始音频数据，浏览器无法直接播放，请下载后使用。
                   </p>
-                  {clip.playable ? (
-                    <audio controls preload="metadata" src={clip.url} className="mt-2 h-10 w-full">
-                      你的浏览器不支持在线播放，请下载后收听。
-                    </audio>
-                  ) : (
-                    <p className="mt-2 text-xs text-slate-400">PCM 是原始音频数据，浏览器无法直接播放，请下载后使用。</p>
-                  )}
-                  <div className="mt-2 flex items-center justify-between gap-2">
-                    <span className="text-[11px] text-slate-500">{formatDateTime(clip.createdAt)}</span>
-                    <div className="flex items-center gap-2">
-                      <a href={clip.url} download={filename} className="btn-secondary px-2.5 py-1 text-xs">
-                        <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                        下载
-                      </a>
-                      <button
-                        type="button"
-                        onClick={() => removeClip(clip.id)}
-                        className="btn-ghost px-2 py-1 text-xs"
-                        aria-label={`删除这条音频：${clip.text.slice(0, 20)}`}
-                      >
-                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                        删除
-                      </button>
-                    </div>
+                )}
+                <div className="mt-2 flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-slate-500">{formatDateTime(clip.created_at)}</span>
+                  <div className="flex items-center gap-2">
+                    <a
+                      href={buildSpeechAudioUrl(clip.id, true)}
+                      download
+                      className="btn-secondary px-2.5 py-1 text-xs"
+                    >
+                      <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                      下载
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => void removeClip(clip.id)}
+                      className="btn-ghost px-2 py-1 text-xs"
+                      aria-label={`删除这条音频：${clip.text.slice(0, 20)}`}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      删除
+                    </button>
                   </div>
-                </li>
-              );
-            })}
+                </div>
+              </li>
+            ))}
           </ul>
         )}
       </section>
