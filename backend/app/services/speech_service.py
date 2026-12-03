@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, List, Optional
 
+import httpx
 from fastapi import HTTPException, status
 from fastapi.responses import Response
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -296,8 +297,18 @@ async def synthesize_speech(
             # not reach the WebUI as an authentication failure of its own.
             code = exc.status_code if exc.status_code not in (401, 403) else status.HTTP_502_BAD_GATEWAY
             raise HTTPException(status_code=code, detail=_readable_upstream_error(exc)) from exc
-        # The whole clip is needed to store it, so the stream is collected here.
-        audio = b"".join([chunk async for chunk in upstream.body_iterator])
+        # The whole clip is needed to store it, so the stream is collected here. A server that fails
+        # while synthesizing has already sent its 200 header and simply cuts the stream off.
+        try:
+            audio = b"".join([chunk async for chunk in upstream.body_iterator])
+        except httpx.HTTPError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=(
+                    "语音服务在合成过程中中断（常见原因：该音色不支持这段文字的语言，或服务端出错，"
+                    f"详见机器日志）：{type(exc).__name__}"
+                ),
+            ) from exc
         mime_type = upstream.media_type or "application/octet-stream"
         if not audio:
             raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="语音服务返回了空的音频")

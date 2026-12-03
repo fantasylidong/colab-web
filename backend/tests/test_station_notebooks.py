@@ -578,3 +578,46 @@ def test_station_child_processes_do_not_inherit_kernel_only_settings(tmp_path, m
     )
     proc.wait(timeout=20)
     assert out.read_text().strip() == "unset"
+
+
+def test_speaches_station_patches_the_mandarin_language_code(tmp_path) -> None:
+    """Kokoro tags Mandarin voices "zh"; espeak-ng only accepts "cmn" (seen failing on a T4)."""
+    source = (STATION_DIR / "speaches.station.py").read_text(encoding="utf-8")
+    start = source.index("kokoro_py = repo_dir")
+    end = source.index("print(\"🔧", start)
+    end = source.index("\n", end) + 1
+    patch_snippet = source[start:end]
+
+    upstream = (
+        "    def handle_speech_request(self, request):\n"
+        "        voice_language = next(v.language for v in VOICES if v.name == request.voice)\n"
+        "        with self.load_model(request.model) as tts:\n"
+        "            stream = tts.create_stream(request.text, request.voice, lang=voice_language)\n"
+    )
+    kokoro = tmp_path / "src" / "speaches" / "executors" / "kokoro.py"
+    kokoro.parent.mkdir(parents=True)
+    kokoro.write_text(upstream, encoding="utf-8")
+
+    for _ in range(2):  # idempotent
+        exec(compile(patch_snippet, "<patch>", "exec"), {"repo_dir": tmp_path})
+    patched = kokoro.read_text(encoding="utf-8")
+    assert patched.count("colab-web: espeak") == 1
+
+    namespace = {"VOICES": [type("V", (), {"name": "zf_xiaoxiao", "language": "zh"})(),
+                            type("V", (), {"name": "af_heart", "language": "en-us"})()]}
+    exec(compile("class Executor:\n" + patched, "kokoro.py", "exec"), namespace)
+    handle = namespace["Executor"].handle_speech_request
+    seen = {}
+
+    class Tts:
+        def create_stream(self, text, voice, lang):
+            seen[voice] = lang
+
+    class Mgr:
+        def load_model(self, _model):
+            import contextlib
+            return contextlib.nullcontext(Tts())
+
+    for voice in ("zf_xiaoxiao", "af_heart"):
+        handle(Mgr(), type("R", (), {"voice": voice, "model": "m", "text": "t"})())
+    assert seen == {"zf_xiaoxiao": "cmn", "af_heart": "en-us"}

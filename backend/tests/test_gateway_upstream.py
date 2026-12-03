@@ -194,6 +194,10 @@ class FakeUpstream:
                 return JSONResponse(status_code=400, content={"detail": "Voice 'no_such_voice' is not supported."})
             if body.get("voice") == "locked":
                 return JSONResponse(status_code=401, content={"detail": "Invalid API key"})
+            if body.get("voice") == "breaks_midway":
+                # Like Speaches when synthesis fails after the 200 header was sent: the connection
+                # closes in the middle of a chunked body (written raw, as a crashing server leaves it).
+                raise _CutConnection()
             return Response(
                 content=b"ID3-fake-mp3-bytes",
                 media_type="audio/mpeg",
@@ -214,6 +218,54 @@ class FakeUpstream:
                     await asyncio.sleep(0.01)
 
             return StreamingResponse(gen(), media_type="text/plain")
+
+
+class _CutConnection(Exception):
+    pass
+
+
+class _TruncatingServer:
+    """Answers every request with a 200 chunked body that is cut off before its final chunk."""
+
+    def __init__(self) -> None:
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(8)
+        self.port = self.sock.getsockname()[1]
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self) -> None:
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            with conn:
+                data = b""
+                while b"\r\n\r\n" not in data:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    data += chunk
+                head, _, rest = data.partition(b"\r\n\r\n")
+                length = 0
+                for line in head.split(b"\r\n"):
+                    if line.lower().startswith(b"content-length:"):
+                        length = int(line.split(b":", 1)[1])
+                while len(rest) < length:
+                    more = conn.recv(65536)
+                    if not more:
+                        break
+                    rest += more
+                payload = b"RIFF-partial-audio"
+                conn.sendall(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: audio/wav\r\ntransfer-encoding: chunked\r\n\r\n"
+                    + f"{len(payload):x}\r\n".encode() + payload + b"\r\n"
+                )  # ...and no terminating 0-length chunk
+
+    def close(self) -> None:
+        self.sock.close()
 
 
 @pytest.fixture
@@ -481,6 +533,22 @@ async def test_real_upstream_speech_page_options_and_synthesis(
     # ...but an upstream auth failure is not presented as the admin's own session expiring.
     locked = await client.post(base, headers=admin_headers, json={"input": "hi", "voice": "locked"})
     assert locked.status_code == 502 and "Invalid API key" in locked.json()["detail"]
+
+    # A stream cut off mid-way is reported as an upstream failure, and nothing is saved.
+    clips_before = len((await client.get("/api/speech/clips", headers=admin_headers)).json())
+    truncating = _TruncatingServer()
+    original_upstream = runtime.local_upstream_url
+    try:
+        runtime.local_upstream_url = f"http://127.0.0.1:{truncating.port}"
+        await db_session.commit()
+        cut = await client.post(base, headers=admin_headers, json={"input": "你好", "voice": "zf_xiaoxiao"})
+    finally:
+        runtime.local_upstream_url = original_upstream
+        await db_session.commit()
+        truncating.close()
+    assert cut.status_code == 502, (cut.status_code, cut.content[:120])
+    assert "中断" in cut.json()["detail"]
+    assert len((await client.get("/api/speech/clips", headers=admin_headers)).json()) == clips_before
 
     assert (await client.post(base, json={"input": "hi"})).status_code == 401
     assert (await client.post(base, headers=admin_headers, json={"input": ""})).status_code == 422

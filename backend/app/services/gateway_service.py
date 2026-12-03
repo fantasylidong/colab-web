@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 import uuid
 from dataclasses import dataclass
@@ -32,6 +33,8 @@ from .gateway_protocols import (
     openai_to_anthropic_response,
 )
 from .orchestrator import orchestrator
+
+logger = logging.getLogger(__name__)
 
 _MODEL_CACHE_TTL_SECONDS = 60.0
 
@@ -451,6 +454,12 @@ class GatewayService:
                 async for chunk in response.aiter_raw():
                     if chunk:
                         yield chunk
+            except httpx.HTTPError as exc:
+                # Headers are already sent, so the client only sees a truncated body. Record why.
+                logger.warning(
+                    "Upstream %s ended mid-stream: %s: %s", response.request.url.path, type(exc).__name__, exc
+                )
+                raise
             finally:
                 await response.aclose()
                 await client.aclose()

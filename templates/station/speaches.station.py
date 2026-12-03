@@ -33,6 +33,23 @@ subprocess.run(["git", "pull", "--ff-only"], cwd=str(repo_dir), stdout=subproces
 uv = cw.ensure_uv()
 cw.run([uv, "sync", "--frozen", "--no-dev"], cwd=str(repo_dir))
 
+# Kokoro's Mandarin voices are tagged "zh", but the espeak-ng phonemizer that kokoro-onnx uses only
+# knows Mandarin as "cmn": every zf_*/zm_* request fails mid-stream with "language zh is not
+# supported". Translate the code where Speaches hands it to the synthesizer (checked on a T4: the
+# result transcribes back correctly). Idempotent, and a no-op once upstream fixes it.
+kokoro_py = repo_dir / "src" / "speaches" / "executors" / "kokoro.py"
+source = kokoro_py.read_text(encoding="utf-8")
+marker = "voice_language = next(v.language for v in VOICES if v.name == request.voice)"
+if marker in source and "colab-web: espeak" not in source:
+    indent = source[: source.index(marker)].rsplit("\n", 1)[-1]
+    patched = source.replace(
+        marker,
+        marker + "\n" + indent + 'voice_language = {"zh": "cmn"}.get(voice_language, voice_language)  # colab-web: espeak names Mandarin "cmn"',
+        1,
+    )
+    kokoro_py.write_text(patched, encoding="utf-8")
+    print("🔧 已修正中文音色的发音语言代码（zh → cmn）")
+
 cw.write_state("speaches_install", {"repo_dir": str(repo_dir), "venv": str(repo_dir / ".venv")})
 cw.emit("install_done", station="speaches", ref=ref)
 print(f"✅ Speaches 已安装到 {repo_dir}")
