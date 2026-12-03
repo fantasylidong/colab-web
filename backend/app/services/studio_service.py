@@ -1,0 +1,1275 @@
+from __future__ import annotations
+
+import base64
+import copy
+import html
+import io
+import json
+import math
+import re
+import secrets
+import time
+import zipfile
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ..config import get_settings
+from ..models import (
+    ColabAccount,
+    GalleryAsset,
+    RuntimeInstance,
+    StudioProject,
+    StudioTask,
+    StudioWorkflow,
+    utcnow,
+)
+from ..schemas import (
+    ComfyQueueWorkflowRequest,
+    GalleryAssetResponse,
+    ParsedPromptShot,
+    PromptParseResponse,
+    StudioLoraSlot,
+    StudioProjectResponse,
+    StudioTaskCreateRequest,
+    StudioTaskResponse,
+    StudioWorkflowCreateRequest,
+    StudioWorkflowResponse,
+)
+from .comfyui_service import (
+    DEFAULT_MOCK_WORKFLOW_GRAPH,
+    comfyui_service,
+    patch_comfyui_workflow,
+)
+
+# 10 built-in flagship workflows blending Colab PRO 6000 Video Studio + Drawing Studio pipelines
+BUILTIN_WORKFLOWS: List[Dict[str, Any]] = [
+    {
+        "slug": "minimax-h3-fl2va-t2v",
+        "name": "MiniMax H3 · FL2VA 音画同步视频（文生 / 首尾帧）",
+        "category": "video",
+        "engine_family": "minimax_h3",
+        "description": "原生 768p 24fps 音画同步视频生成，强制 32 倍数分辨率与 5+17k 帧数对齐，支持 8 步 Turbo 与 20 步高画质。",
+        "default_params": {
+            "width": 1280,
+            "height": 736,
+            "frames": 124,
+            "fps": 24,
+            "steps": 8,
+            "cfg": 5.0,
+            "rife_fps": 0,
+            "crf": 18,
+        },
+        "lora_slots": [
+            {
+                "node_id": "5",
+                "name": "minimax_h3_fl2v_turbo_8step_v1.2_768p_comfyui_bf16.safetensors",
+                "strength_model": 1.0,
+                "strength_clip": 1.0,
+                "enabled": True,
+            }
+        ],
+        "tags": ["MiniMax H3", "音画同步", "T2V", "I2V"],
+    },
+    {
+        "slug": "minimax-h3-ref2va",
+        "name": "MiniMax H3 · Ref2VA 多参考图主体一致视频",
+        "category": "video",
+        "engine_family": "minimax_h3",
+        "description": "支持最多 9 张参考图锁定多角色与场景外观一致性，同步输出 32kHz 立体声对白与音效。",
+        "default_params": {
+            "width": 1280,
+            "height": 736,
+            "frames": 124,
+            "fps": 24,
+            "steps": 12,
+            "cfg": 5.0,
+            "crf": 18,
+        },
+        "lora_slots": [
+            {
+                "node_id": "5",
+                "name": "minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors",
+                "strength_model": 1.0,
+                "strength_clip": 1.0,
+                "enabled": True,
+            }
+        ],
+        "tags": ["MiniMax H3", "Ref2V", "多参考图"],
+    },
+    {
+        "slug": "minimax-h3-continue",
+        "name": "MiniMax H3 · 路线 B 尾段惯性续写",
+        "category": "video",
+        "engine_family": "minimax_h3",
+        "description": "从图库选中上一段视频提取末尾 5 或 22 帧锚定运动惯性，支持追加目标关键帧续写长镜头。",
+        "default_params": {
+            "width": 1280,
+            "height": 736,
+            "frames": 124,
+            "fps": 24,
+            "steps": 10,
+            "cfg": 5.0,
+            "guide_tail_frames": 22,
+        },
+        "lora_slots": [],
+        "tags": ["MiniMax H3", "续写", "长视频"],
+    },
+    {
+        "slug": "minimax-h3-2k-regen",
+        "name": "Open-H3-Regenerate-2K-IC · 2K 重绘精修",
+        "category": "upscale",
+        "engine_family": "minimax_h3",
+        "description": "将 768p 草稿视频 3 步重绘放大至 2560×1440 (2K)，保留原音频与人物口型细节。",
+        "default_params": {
+            "width": 2560,
+            "height": 1440,
+            "frames": 124,
+            "fps": 24,
+            "steps": 3,
+            "cfg": 1.0,
+        },
+        "lora_slots": [],
+        "tags": ["MiniMax H3", "2K 精修", "Upscale"],
+    },
+    {
+        "slug": "wan22-t2v-14b",
+        "name": "Wan 2.2 · 14B 双专家文生视频（PRO 6000 满血）",
+        "category": "video",
+        "engine_family": "wan22",
+        "description": "阿里通义万相 2.2 14B 双专家高动态电影级文生视频，支持 LightX2V 4 步加速 LoRA。",
+        "default_params": {
+            "width": 1280,
+            "height": 720,
+            "frames": 81,
+            "fps": 16,
+            "steps": 24,
+            "cfg": 5.5,
+        },
+        "lora_slots": [
+            {
+                "node_id": "5",
+                "name": "wan2.2_t2v_lightx2v_4steps_lora.safetensors",
+                "strength_model": 1.0,
+                "strength_clip": 1.0,
+                "enabled": False,
+            }
+        ],
+        "tags": ["Wan 2.2", "14B", "T2V"],
+    },
+    {
+        "slug": "ltx25-av-22b",
+        "name": "LTX-2.5 · 22B 原生音画同步 + 2x 空间放大",
+        "category": "video",
+        "engine_family": "ltx25",
+        "description": "Lightricks LTX-2.5 22B 端到端视频+音效同步生成，支持两阶段 2x 放大。",
+        "default_params": {
+            "width": 1280,
+            "height": 768,
+            "frames": 97,
+            "fps": 24,
+            "steps": 20,
+            "cfg": 4.0,
+        },
+        "lora_slots": [],
+        "tags": ["LTX-2.5", "音画同步", "22B"],
+    },
+    {
+        "slug": "hunyuan15-720p",
+        "name": "HunyuanVideo 1.5 · 720p 电影质感",
+        "category": "video",
+        "engine_family": "hunyuan15",
+        "description": "腾讯混元视频 1.5 720p 电影光影与中文语义强化工作流。",
+        "default_params": {
+            "width": 1280,
+            "height": 720,
+            "frames": 97,
+            "fps": 24,
+            "steps": 30,
+            "cfg": 6.0,
+        },
+        "lora_slots": [],
+        "tags": ["Hunyuan 1.5", "720p", "电影质感"],
+    },
+    {
+        "slug": "moss-image-sft",
+        "name": "MOSS Image · 插画与可视化坐标排版（Base / SFT）",
+        "category": "image",
+        "engine_family": "moss",
+        "description": "适配 OpenMOSS 坐标排版 JSON 与中英文精准文字渲染，支持 Base（高 Shift 厚涂）与 SFT（多格分镜稳健）一键切换。",
+        "default_params": {
+            "width": 896,
+            "height": 1344,
+            "steps": 28,
+            "cfg": 3.5,
+            "shift": 3.5,
+            "sampler": "er_sde",
+            "scheduler": "simple",
+            "moss_variant": "sft",
+        },
+        "lora_slots": [],
+        "tags": ["MOSS", "海报排版", "漫画分镜", "1K/2K"],
+    },
+    {
+        "slug": "sdxl-inpaint",
+        "name": "SDXL / MOSS · 局部涂鸦蒙版重绘 (Inpaint)",
+        "category": "inpaint",
+        "engine_family": "sdxl",
+        "description": "配合涂鸦蒙版编辑器（MaskEditor）对图库作品进行修手、换装或局部细节重绘。",
+        "default_params": {
+            "width": 1024,
+            "height": 1024,
+            "steps": 26,
+            "cfg": 5.5,
+            "denoise": 0.65,
+            "grow_mask_by": 12,
+        },
+        "lora_slots": [],
+        "tags": ["Inpaint", "局部修复", "Mask"],
+    },
+    {
+        "slug": "seedvr2-upscale",
+        "name": "SeedVR2 · AI 单图 / 视频超分精修",
+        "category": "upscale",
+        "engine_family": "seedvr2",
+        "description": "内置 Full-HD / Balanced / Low-VRAM 三档预设，自动 4k+1 时序批帧对齐与色彩校正（lab/wavelet/adain）。",
+        "default_params": {
+            "width": 1920,
+            "height": 1080,
+            "steps": 1,
+            "seedvr2_preset": "balanced",
+            "color_correction": "lab",
+            "batch_frames": 13,
+            "blocks_to_swap": 0,
+        },
+        "lora_slots": [],
+        "tags": ["SeedVR2", "超分精修", "4k+1"],
+    },
+]
+
+SEEDVR2_PRESETS: Dict[str, Dict[str, Any]] = {
+    "full_hd": {"short_edge": 1080, "batch_frames": 17, "overlap_frames": 4, "blocks_to_swap": 0},
+    "balanced": {"short_edge": 768, "batch_frames": 13, "overlap_frames": 3, "blocks_to_swap": 8},
+    "low_vram": {"short_edge": 512, "batch_frames": 9, "overlap_frames": 2, "blocks_to_swap": 16},
+}
+
+
+def _studio_media_dir() -> Path:
+    d = get_settings().data_dir / "studio" / "media"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _safe_json_loads(raw: str, fallback: Any) -> Any:
+    try:
+        parsed = json.loads(raw)
+        return parsed
+    except Exception:
+        return fallback
+
+
+def _build_default_graph_for_workflow(meta: Dict[str, Any]) -> Dict[str, Any]:
+    g = copy.deepcopy(DEFAULT_MOCK_WORKFLOW_GRAPH)
+    defaults = meta.get("default_params") or {}
+    if defaults.get("width"):
+        g["3"]["inputs"]["width"] = int(defaults["width"])
+    if defaults.get("height"):
+        g["3"]["inputs"]["height"] = int(defaults["height"])
+    if defaults.get("frames"):
+        g["3"]["inputs"]["length"] = int(defaults["frames"])
+    if defaults.get("steps"):
+        g["4"]["inputs"]["steps"] = int(defaults["steps"])
+    if defaults.get("cfg") is not None:
+        g["4"]["inputs"]["cfg"] = float(defaults["cfg"])
+    if defaults.get("shift") is not None:
+        g["4"]["inputs"]["shift"] = float(defaults["shift"])
+    if defaults.get("sampler"):
+        g["4"]["inputs"]["sampler_name"] = str(defaults["sampler"])
+    if defaults.get("scheduler"):
+        g["4"]["inputs"]["scheduler"] = str(defaults["scheduler"])
+    loras = meta.get("lora_slots") or []
+    if loras:
+        first = loras[0]
+        g["5"] = {
+            "class_type": "LoraLoader",
+            "_meta": {"title": "Primary LoRA"},
+            "inputs": {
+                "lora_name": first["name"],
+                "strength_model": float(first.get("strength_model", 1.0)),
+                "strength_clip": float(first.get("strength_clip", 1.0)),
+            },
+        }
+    return g
+
+
+def align_h3_dimension(val: int) -> int:
+    return max(64, int(round(val / 32.0)) * 32)
+
+
+def align_h3_frames(frames: int) -> int:
+    """Align requested frame count upward to MiniMax H3 5 + 17k constraint (max 3600)."""
+    clamped = max(5, min(int(frames), 3600))
+    if (clamped - 5) % 17 == 0:
+        return clamped
+    k = math.ceil((clamped - 5) / 17.0)
+    aligned = 5 + 17 * k
+    return min(aligned, 3592)  # 5 + 17*211 = 3592 <= 3600
+
+
+def align_seedvr2_batch_frames(frames: int) -> int:
+    clamped = max(1, min(int(frames), 65))
+    if (clamped - 1) % 4 == 0:
+        return clamped
+    return min(65, 1 + 4 * math.ceil((clamped - 1) / 4.0))
+
+
+def align_studio_params(
+    workflow: StudioWorkflow,
+    req: StudioTaskCreateRequest,
+) -> Tuple[Dict[str, Any], List[str]]:
+    """Merge workflow defaults + request overrides and enforce engine constraints (H3 / MOSS / SeedVR2)."""
+    defaults = _safe_json_loads(workflow.default_params_json, {})
+    if not isinstance(defaults, dict):
+        defaults = {}
+    params: Dict[str, Any] = dict(defaults)
+    notes: List[str] = []
+
+    for field in (
+        "width",
+        "height",
+        "steps",
+        "cfg",
+        "shift",
+        "sampler",
+        "scheduler",
+        "seed",
+        "frames",
+        "fps",
+        "rife_fps",
+        "crf",
+        "denoise",
+        "grow_mask_by",
+        "seedvr2_preset",
+        "moss_variant",
+    ):
+        val = getattr(req, field, None)
+        if val is not None:
+            params[field] = val
+
+    if params.get("seed") is None:
+        params["seed"] = secrets.randbelow(2_147_483_647)
+
+    engine = (workflow.engine_family or "generic").lower()
+
+    # 1. MiniMax H3 hard constraints: width/height multiples of 32, frames = 5 + 17k at 24fps
+    if engine == "minimax_h3":
+        orig_w = int(params.get("width") or 1280)
+        orig_h = int(params.get("height") or 736)
+        new_w = align_h3_dimension(orig_w)
+        new_h = align_h3_dimension(orig_h)
+        if new_w != orig_w or new_h != orig_h:
+            notes.append(f"H3 分辨率已自动对齐至 32 倍数：{orig_w}×{orig_h} → {new_w}×{new_h}")
+        params["width"] = new_w
+        params["height"] = new_h
+
+        orig_f = int(params.get("frames") or 124)
+        new_f = align_h3_frames(orig_f)
+        if new_f != orig_f:
+            notes.append(f"H3 帧数已向上对齐至 5+17k 约束：{orig_f} → {new_f} 帧")
+        params["frames"] = new_f
+        params["fps"] = 24
+        params["actual_duration_sec"] = round(new_f / 24.0, 2)
+
+    # 2. MOSS Base / SFT recommendations & anti-footgun guardrails
+    elif engine == "moss":
+        variant = str(params.get("moss_variant") or "sft").lower()
+        params["moss_variant"] = variant
+        if variant == "base":
+            params.setdefault("steps", 36)
+            params.setdefault("cfg", 3.2)
+            params.setdefault("shift", 5.0)
+            if float(params.get("shift", 5.0)) < 4.3:
+                notes.append("预警：MOSS Base 建议 shift >= 4.3（当前偏低，易导致色彩发灰）")
+        else:
+            params.setdefault("steps", 28)
+            params.setdefault("cfg", 3.5)
+            params.setdefault("shift", 3.5)
+        w = int(params.get("width") or 896)
+        h = int(params.get("height") or 1344)
+        # Snap to 16px multiples for MOSS canvas coordinates
+        w16 = max(64, int(round(w / 16.0)) * 16)
+        h16 = max(64, int(round(h / 16.0)) * 16)
+        if w16 != w or h16 != h:
+            notes.append(f"MOSS 画布已吸附至 16 倍数：{w}×{h} → {w16}×{h16}")
+        params["width"] = w16
+        params["height"] = h16
+        if w16 * h16 > 2048 * 2048:
+            notes.append(f"显存提醒：当前单图像素 {w16}×{h16} 较高，建议开启 High-RAM 或切至 PRO 6000 / H100")
+
+    # 3. SeedVR2 preset alignment (4k+1 batch frames)
+    elif engine == "seedvr2":
+        preset_key = str(params.get("seedvr2_preset") or "balanced").lower()
+        preset_vals = SEEDVR2_PRESETS.get(preset_key, SEEDVR2_PRESETS["balanced"])
+        params["seedvr2_preset"] = preset_key
+        for pk, pv in preset_vals.items():
+            if req.seedvr2_preset is not None:
+                params[pk] = pv
+            else:
+                params.setdefault(pk, pv)
+        orig_bf = int(params.get("batch_frames", 13))
+        new_bf = align_seedvr2_batch_frames(orig_bf)
+        if new_bf != orig_bf:
+            notes.append(f"SeedVR2 时序批帧已对齐至 4k+1：{orig_bf} → {new_bf}")
+        params["batch_frames"] = new_bf
+
+    # 4. LoRA slots & references
+    if req.loras:
+        params["loras"] = [l.model_dump() for l in req.loras]
+    else:
+        default_loras = _safe_json_loads(workflow.lora_slots_json, [])
+        if isinstance(default_loras, list) and default_loras:
+            params["loras"] = default_loras
+    if req.reference_asset_ids:
+        params["reference_asset_ids"] = list(req.reference_asset_ids)
+    if req.mask_asset_id:
+        params["mask_asset_id"] = req.mask_asset_id
+
+    return params, notes
+
+
+def apply_loras_to_graph(graph: Dict[str, Any], loras: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], List[str]]:
+    patched = copy.deepcopy(graph)
+    changes: List[str] = []
+    extra_idx = 0
+    for lora in loras:
+        if not isinstance(lora, dict) or not lora.get("name"):
+            continue
+        enabled = bool(lora.get("enabled", True))
+        node_id = str(lora.get("node_id") or "").strip()
+        sm = float(lora.get("strength_model", 1.0)) if enabled else 0.0
+        sc = float(lora.get("strength_clip", 1.0)) if enabled else 0.0
+        if node_id and node_id in patched and isinstance(patched[node_id], dict):
+            inputs = patched[node_id].setdefault("inputs", {})
+            inputs["lora_name"] = str(lora["name"])
+            inputs["strength_model"] = sm
+            inputs["strength_clip"] = sc
+            changes.append(f"{node_id}.lora({lora['name']}@{sm:.2f})")
+        elif enabled:
+            extra_idx += 1
+            new_id = f"lora_chain_{extra_idx}"
+            patched[new_id] = {
+                "class_type": "LoraLoader",
+                "_meta": {"title": f"Auto-Chained LoRA #{extra_idx}"},
+                "inputs": {
+                    "lora_name": str(lora["name"]),
+                    "strength_model": sm,
+                    "strength_clip": sc,
+                },
+            }
+            changes.append(f"{new_id}.lora({lora['name']}@{sm:.2f})")
+    return patched, changes
+
+
+# ---------- Mixed Storyboard / WebUI Prompt Batch Parser ----------
+
+LORA_TAG_RE = re.compile(r"<lora:([^:>]+):([0-9.]+)(?::([0-9.]+))?>", re.IGNORECASE)
+KV_PARAM_PATTERNS = {
+    "steps": re.compile(r"\b(?:steps|步数)\s*[:=：]\s*(\d+)", re.IGNORECASE),
+    "cfg": re.compile(r"\b(?:cfg(?:\s*scale)?)\s*[:=：]\s*([0-9.]+)", re.IGNORECASE),
+    "shift": re.compile(r"\b(?:shift)\s*[:=：]\s*([0-9.]+)", re.IGNORECASE),
+    "seed": re.compile(r"\b(?:seed|种子)\s*[:=：]\s*(\d+)", re.IGNORECASE),
+    "frames": re.compile(r"\b(?:frames|帧数|length)\s*[:=：]\s*(\d+)", re.IGNORECASE),
+    "sampler": re.compile(r"\b(?:sampler|采样器)\s*[:=：]\s*([A-Za-z0-9_+-]+)", re.IGNORECASE),
+    "scheduler": re.compile(r"\b(?:scheduler|调度器)\s*[:=：]\s*([A-Za-z0-9_+-]+)", re.IGNORECASE),
+    "size": re.compile(r"\b(?:size|resolution|尺寸|分辨率)?\s*[:=：]?\s*(\d{3,4})\s*[xX×*]\s*(\d{3,4})\b"),
+}
+
+
+def _extract_shot_fields(block: str, index: int, fallback_title: str = "") -> Optional[ParsedPromptShot]:
+    lines = [l.strip() for l in block.strip().splitlines() if l.strip()]
+    if not lines:
+        return None
+
+    title = fallback_title or f"镜头 #{index}"
+    pos_lines: List[str] = []
+    neg_lines: List[str] = []
+    mode = "pos"
+    params: Dict[str, Any] = {}
+    loras: List[StudioLoraSlot] = []
+
+    for raw_line in lines:
+        # Strip markdown fences and quote commentary
+        if raw_line.startswith("```"):
+            continue
+        if raw_line.startswith(">") and not re.search(r"(?:prompt|正向|负向|negative)", raw_line, re.I):
+            continue
+
+        # Heading line becomes title
+        if raw_line.startswith("#"):
+            candidate_title = raw_line.lstrip("#").strip()
+            if candidate_title:
+                title = candidate_title[:120]
+            continue
+
+        # Extract <lora:name:weight> tags anywhere
+        for m in LORA_TAG_RE.finditer(raw_line):
+            loras.append(
+                StudioLoraSlot(
+                    name=m.group(1).strip(),
+                    strength_model=float(m.group(2)),
+                    strength_clip=float(m.group(3) or m.group(2)),
+                    enabled=True,
+                )
+            )
+        line = LORA_TAG_RE.sub("", raw_line).strip()
+        if not line:
+            continue
+
+        # Negative prompt prefix
+        neg_match = re.match(
+            r"^(?:\*\*)?(?:negative\s*prompt|negative|neg|负向提示词|反向提示词|负向)(?:\*\*)?\s*[:：]\s*(.*)$",
+            line,
+            re.IGNORECASE,
+        )
+        if neg_match:
+            mode = "neg"
+            rest = neg_match.group(1).strip()
+            if rest:
+                neg_lines.append(rest)
+            continue
+
+        # Positive prompt prefix
+        pos_match = re.match(
+            r"^(?:\*\*)?(?:positive\s*prompt|positive|prompt|正向提示词|提示词|正向|画面描述)(?:\*\*)?\s*[:：]\s*(.*)$",
+            line,
+            re.IGNORECASE,
+        )
+        if pos_match:
+            mode = "pos"
+            rest = pos_match.group(1).strip()
+            if rest:
+                pos_lines.append(rest)
+            continue
+
+        # Parameter dump line (WebUI / NovelAI style)
+        param_hits = 0
+        for key, pat in KV_PARAM_PATTERNS.items():
+            m = pat.search(line)
+            if not m:
+                continue
+            param_hits += 1
+            if key == "size":
+                params["width"] = int(m.group(1))
+                params["height"] = int(m.group(2))
+            elif key in ("steps", "seed", "frames"):
+                params[key] = int(m.group(1))
+            elif key in ("cfg", "shift"):
+                params[key] = float(m.group(1))
+            else:
+                params[key] = m.group(1).strip()
+
+        if param_hits >= 2 or re.match(r"^(?:steps|cfg|size|seed|sampler|shift|参数)\s*[:=：]", line, re.I):
+            continue
+
+        # Skip pure commentary notes
+        if re.match(r"^(?:备注|说明|note|thinking|思考)\s*[:：]", line, re.I):
+            continue
+
+        if mode == "neg":
+            neg_lines.append(line)
+        else:
+            pos_lines.append(line)
+
+    prompt_text = " ".join(pos_lines).strip(" ,;")
+    if not prompt_text:
+        return None
+
+    return ParsedPromptShot(
+        index=index,
+        title=title,
+        prompt=prompt_text,
+        negative_prompt=" ".join(neg_lines).strip(" ,;"),
+        width=params.get("width"),
+        height=params.get("height"),
+        steps=params.get("steps"),
+        cfg=params.get("cfg"),
+        shift=params.get("shift"),
+        seed=params.get("seed"),
+        sampler=params.get("sampler"),
+        scheduler=params.get("scheduler"),
+        frames=params.get("frames"),
+        loras=loras,
+    )
+
+
+def parse_mixed_prompts(raw_text: str) -> PromptParseResponse:
+    """Parse Markdown storyboards, tables, code blocks, or WebUI param dumps into structured shots."""
+    text = raw_text.replace("\r\n", "\n").strip()
+    shots: List[ParsedPromptShot] = []
+    warnings: List[str] = []
+
+    # 1. Detect Markdown table rows if present
+    table_lines = [l.strip() for l in text.splitlines() if l.strip().startswith("|") and l.strip().endswith("|")]
+    if len(table_lines) >= 3 and re.match(r"^\|[\s:|-]+\|$", table_lines[1]):
+        headers = [c.strip().lower() for c in table_lines[0].strip("|").split("|")]
+        for row_idx, row in enumerate(table_lines[2:], start=1):
+            cols = [c.strip() for c in row.strip("|").split("|")]
+            if len(cols) < 2:
+                continue
+            title = cols[0] or f"表格镜头 #{row_idx}"
+            prompt_parts = []
+            neg_text = ""
+            size_w: Optional[int] = None
+            size_h: Optional[int] = None
+            for h_name, val in zip(headers, cols):
+                if not val:
+                    continue
+                if any(k in h_name for k in ("neg", "负", "反")):
+                    neg_text = val
+                elif any(k in h_name for k in ("size", "尺寸", "分辨率")):
+                    sm = KV_PARAM_PATTERNS["size"].search(val)
+                    if sm:
+                        size_w, size_h = int(sm.group(1)), int(sm.group(2))
+                elif any(k in h_name for k in ("prompt", "提示", "画面", "描述", "分镜")):
+                    prompt_parts.append(val)
+            prompt_joined = " ".join(prompt_parts).strip() or cols[1]
+            if prompt_joined:
+                shots.append(
+                    ParsedPromptShot(
+                        index=len(shots) + 1,
+                        title=title[:120],
+                        prompt=prompt_joined,
+                        negative_prompt=neg_text,
+                        width=size_w,
+                        height=size_h,
+                    )
+                )
+        if shots:
+            return PromptParseResponse(shots=shots, warnings=warnings)
+
+    # 2. Split by Markdown headings, horizontal rules, or numbered shot dividers
+    sections = re.split(
+        r"\n(?=#{1,4}\s+|---+\s*\n|\*\*\*+\s*\n|(?:镜头|分镜|Shot|Scene|Panel)\s*#?\d+\b)",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if len(sections) == 1:
+        # Try blank-line paragraph split when multiple prompts pasted together
+        paras = [p.strip() for p in re.split(r"\n\s*\n+", text) if p.strip()]
+        if len(paras) > 1 and not any(
+            re.match(r"^(?:negative|负向|steps|cfg)\s*[:：]", p, re.I) for p in paras[1:]
+        ):
+            sections = paras
+
+    for sec in sections:
+        parsed = _extract_shot_fields(sec, len(shots) + 1)
+        if parsed is not None:
+            shots.append(parsed)
+
+    if not shots:
+        warnings.append("未能从输入中识别出有效提示词，请检查是否包含非空文本。")
+    return PromptParseResponse(shots=shots, warnings=warnings)
+
+
+def _render_mock_svg_artifact(
+    title: str,
+    workflow_name: str,
+    prompt: str,
+    width: int,
+    height: int,
+    seed: int,
+    kind: str,
+) -> bytes:
+    """Generate a crisp self-contained SVG preview artifact for offline/mock Studio gallery testing."""
+    safe_title = html.escape((title or workflow_name)[:48])
+    safe_wf = html.escape(workflow_name[:52])
+    safe_prompt = html.escape((prompt or "No prompt")[:140])
+    accent = "#22d3ee" if kind == "video" else "#34d399"
+    badge = "VIDEO · 24FPS" if kind == "video" else "IMAGE · STUDIO"
+    svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="800" height="500" viewBox="0 0 800 500">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#090d16"/>
+      <stop offset="55%" stop-color="#111b2e"/>
+      <stop offset="100%" stop-color="#0f2933"/>
+    </linearGradient>
+  </defs>
+  <rect width="800" height="500" fill="url(#bg)"/>
+  <rect x="28" y="28" width="744" height="444" rx="20" fill="none" stroke="{accent}" stroke-opacity="0.35" stroke-width="2"/>
+  <rect x="52" y="54" width="160" height="28" rx="8" fill="{accent}" fill-opacity="0.16"/>
+  <text x="66" y="73" fill="{accent}" font-family="monospace" font-size="13" font-weight="bold">{badge}</text>
+  <text x="52" y="130" fill="#f8fafc" font-family="sans-serif" font-size="24" font-weight="bold">{safe_title}</text>
+  <text x="52" y="164" fill="#94a3b8" font-family="monospace" font-size="14">{safe_wf}</text>
+  <rect x="52" y="196" width="696" height="170" rx="14" fill="#090d16" fill-opacity="0.7" stroke="#1e293b"/>
+  <text x="72" y="232" fill="#cbd5e1" font-family="sans-serif" font-size="15">{safe_prompt[:64]}</text>
+  <text x="72" y="262" fill="#cbd5e1" font-family="sans-serif" font-size="15">{safe_prompt[64:128]}</text>
+  <text x="52" y="424" fill="#64748b" font-family="monospace" font-size="13">RES: {width}x{height}  |  SEED: {seed}  |  COLAB WEB STUDIO</text>
+</svg>"""
+    return svg.encode("utf-8")
+
+
+class StudioService:
+    """Creative Studio service: workflows, snapshot task queue, offline gallery, ZIP export, OpenAI image bridge."""
+
+    async def ensure_seeded(self, db: AsyncSession) -> None:
+        wf_count = (await db.execute(select(func.count(StudioWorkflow.id)))).scalar_one() or 0
+        proj_count = (await db.execute(select(func.count(StudioProject.id)))).scalar_one() or 0
+        if wf_count == 0 or proj_count == 0:
+            await self.seed_defaults(db)
+
+    async def seed_defaults(self, db: AsyncSession) -> None:
+        # Ensure default project
+        default_proj = (
+            await db.execute(select(StudioProject).where(StudioProject.name == "默认项目"))
+        ).scalar_one_or_none()
+        if default_proj is None:
+            db.add(
+                StudioProject(
+                    name="默认项目",
+                    description="未指定项目时的默认作品归档目录",
+                    drive_folder="ComfyUI_Video/output/projects/default",
+                )
+            )
+
+        existing_slugs = set(
+            (await db.execute(select(StudioWorkflow.slug))).scalars().all()
+        )
+        for meta in BUILTIN_WORKFLOWS:
+            if meta["slug"] in existing_slugs:
+                continue
+            graph = _build_default_graph_for_workflow(meta)
+            db.add(
+                StudioWorkflow(
+                    slug=meta["slug"],
+                    name=meta["name"],
+                    category=meta["category"],
+                    engine_family=meta["engine_family"],
+                    description=meta["description"],
+                    workflow_json=json.dumps(graph, ensure_ascii=False),
+                    default_params_json=json.dumps(meta.get("default_params") or {}, ensure_ascii=False),
+                    lora_slots_json=json.dumps(meta.get("lora_slots") or [], ensure_ascii=False),
+                    tags_json=json.dumps(meta.get("tags") or [], ensure_ascii=False),
+                    is_builtin=True,
+                )
+            )
+        await db.commit()
+
+    def to_workflow_response(self, wf: StudioWorkflow) -> StudioWorkflowResponse:
+        raw_loras = _safe_json_loads(wf.lora_slots_json, [])
+        loras = [
+            StudioLoraSlot(**item)
+            for item in (raw_loras if isinstance(raw_loras, list) else [])
+            if isinstance(item, dict) and item.get("name")
+        ]
+        return StudioWorkflowResponse(
+            id=wf.id,
+            slug=wf.slug,
+            name=wf.name,
+            category=wf.category,
+            engine_family=wf.engine_family,
+            description=wf.description,
+            workflow_json=_safe_json_loads(wf.workflow_json, {}),
+            default_params=_safe_json_loads(wf.default_params_json, {}),
+            lora_slots=loras,
+            tags=_safe_json_loads(wf.tags_json, []),
+            is_builtin=wf.is_builtin,
+            created_at=wf.created_at,
+            updated_at=wf.updated_at,
+        )
+
+    async def to_project_response(self, db: AsyncSession, proj: StudioProject) -> StudioProjectResponse:
+        cnt = (
+            await db.execute(
+                select(func.count(GalleryAsset.id)).where(GalleryAsset.project_id == proj.id)
+            )
+        ).scalar_one() or 0
+        return StudioProjectResponse(
+            id=proj.id,
+            name=proj.name,
+            description=proj.description,
+            drive_folder=proj.drive_folder,
+            asset_count=int(cnt),
+            created_at=proj.created_at,
+            updated_at=proj.updated_at,
+        )
+
+    async def to_asset_response(self, db: AsyncSession, asset: GalleryAsset) -> GalleryAssetResponse:
+        proj_name = ""
+        if asset.project_id:
+            proj = await db.get(StudioProject, asset.project_id)
+            if proj:
+                proj_name = proj.name
+        return GalleryAssetResponse(
+            id=asset.id,
+            project_id=asset.project_id,
+            project_name=proj_name,
+            task_id=asset.task_id,
+            runtime_id=asset.runtime_id,
+            account_name=asset.account_name,
+            workflow_slug=asset.workflow_slug,
+            workflow_name=asset.workflow_name,
+            kind=asset.kind,
+            filename=asset.filename,
+            media_url=f"/api/studio/gallery/{asset.id}/media",
+            remote_url=asset.remote_url,
+            mime_type=asset.mime_type,
+            width=asset.width,
+            height=asset.height,
+            duration_sec=asset.duration_sec,
+            file_size_bytes=asset.file_size_bytes,
+            prompt=asset.prompt,
+            negative_prompt=asset.negative_prompt,
+            params=_safe_json_loads(asset.params_json, {}),
+            tags=_safe_json_loads(asset.tags_json, []),
+            is_favorite=asset.is_favorite,
+            created_at=asset.created_at,
+        )
+
+    async def to_task_response(self, db: AsyncSession, task: StudioTask) -> StudioTaskResponse:
+        proj_name = ""
+        if task.project_id:
+            proj = await db.get(StudioProject, task.project_id)
+            if proj:
+                proj_name = proj.name
+        asset_ids = list(
+            (
+                await db.execute(
+                    select(GalleryAsset.id).where(GalleryAsset.task_id == task.id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        snap = _safe_json_loads(task.params_snapshot_json, {})
+        notes = snap.get("_alignment_notes", []) if isinstance(snap, dict) else []
+        return StudioTaskResponse(
+            id=task.id,
+            project_id=task.project_id,
+            project_name=proj_name,
+            account_id=task.account_id,
+            runtime_id=task.runtime_id,
+            workflow_slug=task.workflow_slug,
+            workflow_name=task.workflow_name,
+            title=task.title,
+            status=task.status,
+            prompt=task.prompt,
+            negative_prompt=task.negative_prompt,
+            params_snapshot={k: v for k, v in snap.items() if k != "_alignment_notes"}
+            if isinstance(snap, dict)
+            else {},
+            alignment_notes=[str(n) for n in notes] if isinstance(notes, list) else [],
+            remote_prompt_id=task.remote_prompt_id,
+            progress_pct=task.progress_pct,
+            stage_timings=_safe_json_loads(task.stage_timings_json, {}),
+            error_message=task.error_message,
+            asset_ids=asset_ids,
+            created_at=task.created_at,
+            started_at=task.started_at,
+            completed_at=task.completed_at,
+        )
+
+    async def resolve_or_create_project(
+        self,
+        db: AsyncSession,
+        project_id: Optional[str] = None,
+        project_name: Optional[str] = None,
+    ) -> Optional[StudioProject]:
+        if project_id:
+            proj = await db.get(StudioProject, project_id)
+            if proj:
+                return proj
+        if project_name and project_name.strip():
+            clean = project_name.strip()
+            existing = (
+                await db.execute(select(StudioProject).where(StudioProject.name == clean))
+            ).scalar_one_or_none()
+            if existing:
+                return existing
+            created = StudioProject(
+                name=clean,
+                drive_folder=f"ComfyUI_Video/output/projects/{clean}",
+            )
+            db.add(created)
+            await db.flush()
+            return created
+        return (
+            await db.execute(select(StudioProject).where(StudioProject.name == "默认项目"))
+        ).scalar_one_or_none()
+
+    async def create_snapshot_task(
+        self,
+        db: AsyncSession,
+        req: StudioTaskCreateRequest,
+    ) -> StudioTask:
+        await self.ensure_seeded(db)
+        wf = (
+            await db.execute(
+                select(StudioWorkflow).where(StudioWorkflow.slug == req.workflow_slug.strip())
+            )
+        ).scalar_one_or_none()
+        if wf is None:
+            raise KeyError(f"Studio workflow not found: {req.workflow_slug}")
+
+        proj = await self.resolve_or_create_project(db, req.project_id, req.project_name)
+        aligned_params, notes = align_studio_params(wf, req)
+        base_graph = _safe_json_loads(wf.workflow_json, DEFAULT_MOCK_WORKFLOW_GRAPH)
+        if not isinstance(base_graph, dict) or not base_graph:
+            base_graph = copy.deepcopy(DEFAULT_MOCK_WORKFLOW_GRAPH)
+
+        patched_graph, _ = patch_comfyui_workflow(
+            base_graph,
+            positive_prompt=req.prompt or None,
+            negative_prompt=req.negative_prompt or None,
+            seed=aligned_params.get("seed"),
+            steps=aligned_params.get("steps"),
+            width=aligned_params.get("width"),
+            height=aligned_params.get("height"),
+            frames=aligned_params.get("frames"),
+            node_overrides=req.node_overrides,
+        )
+        if aligned_params.get("loras"):
+            patched_graph, _ = apply_loras_to_graph(patched_graph, aligned_params["loras"])
+
+        snap_to_store = dict(aligned_params)
+        snap_to_store["_alignment_notes"] = notes
+
+        # Resolve target runtime if omitted (pick running ComfyUI runtime if available)
+        runtime_id = req.runtime_id
+        account_id = req.account_id or ""
+        if runtime_id:
+            rt = await db.get(RuntimeInstance, runtime_id)
+            if rt:
+                account_id = account_id or rt.account_id
+        else:
+            q = select(RuntimeInstance).where(
+                RuntimeInstance.status == "running",
+                RuntimeInstance.service_type == "comfyui",
+            )
+            if account_id:
+                q = q.where(RuntimeInstance.account_id == account_id)
+            rt = (await db.execute(q.order_by(RuntimeInstance.started_at.desc()))).scalars().first()
+            if rt:
+                runtime_id = rt.id
+                account_id = rt.account_id
+
+        title = req.title.strip() or (req.prompt.strip()[:42] if req.prompt.strip() else wf.name)
+        task = StudioTask(
+            project_id=proj.id if proj else None,
+            account_id=account_id,
+            runtime_id=runtime_id,
+            workflow_slug=wf.slug,
+            workflow_name=wf.name,
+            title=title,
+            status="queued",
+            prompt=req.prompt,
+            negative_prompt=req.negative_prompt,
+            params_snapshot_json=json.dumps(snap_to_store, ensure_ascii=False),
+            frozen_graph_json=json.dumps(patched_graph, ensure_ascii=False),
+            progress_pct=0,
+            stage_timings_json="{}",
+        )
+        db.add(task)
+        await db.commit()
+        await db.refresh(task)
+
+        if req.auto_dispatch and (
+            runtime_id is not None or get_settings().colab_provider.strip().lower() == "mock"
+        ):
+            task = await self.dispatch_task(db, task.id)
+        return task
+
+    async def dispatch_task(self, db: AsyncSession, task_id: str) -> StudioTask:
+        task = await db.get(StudioTask, task_id)
+        if task is None:
+            raise KeyError(f"Studio task not found: {task_id}")
+        if task.status in ("completed", "canceled"):
+            return task
+
+        t0 = time.monotonic()
+        task.status = "running"
+        task.started_at = utcnow()
+        task.progress_pct = 15
+        await db.commit()
+
+        snap = _safe_json_loads(task.params_snapshot_json, {})
+        frozen_graph = _safe_json_loads(task.frozen_graph_json, DEFAULT_MOCK_WORKFLOW_GRAPH)
+        is_mock = get_settings().colab_provider.strip().lower() == "mock"
+
+        account_name = ""
+        if task.account_id:
+            acc = await db.get(ColabAccount, task.account_id)
+            if acc:
+                account_name = acc.name
+
+        try:
+            rt = await db.get(RuntimeInstance, task.runtime_id) if task.runtime_id else None
+            if rt is not None and rt.status == "running":
+                queued = await comfyui_service.queue_workflow(
+                    db,
+                    rt.id,
+                    ComfyQueueWorkflowRequest(
+                        workflow_name=f"{task.workflow_slug}.json",
+                        workflow_json=frozen_graph,
+                    ),
+                )
+                task.remote_prompt_id = queued.prompt_id
+                task.progress_pct = 60
+                await db.commit()
+
+                res = await comfyui_service.get_job_result(db, rt.id, queued.prompt_id, wait_seconds=5.0)
+                if res.status == "completed" and res.outputs:
+                    await self._archive_outputs_for_task(
+                        db, task, snap, account_name, res.outputs, is_mock=is_mock
+                    )
+                    task.status = "completed"
+                    task.progress_pct = 100
+                    task.completed_at = utcnow()
+                elif res.status == "error":
+                    task.status = "failed"
+                    task.error_message = f"ComfyUI execution error: {res.messages}"
+                    task.completed_at = utcnow()
+                else:
+                    task.progress_pct = 75
+            elif is_mock:
+                # Offline mock studio preview synthesis so Gallery & OpenAI image API work even with GPU off!
+                task.remote_prompt_id = f"mock-studio-{secrets.token_hex(5)}"
+                await self._archive_mock_local_asset(db, task, snap, account_name)
+                task.status = "completed"
+                task.progress_pct = 100
+                task.completed_at = utcnow()
+            else:
+                task.status = "queued"
+                task.progress_pct = 0
+                task.error_message = "暂无运行中的 ComfyUI GPU 实例，任务已保留在快照队列中，开机后可点「派发执行」"
+                await db.commit()
+                await db.refresh(task)
+                return task
+
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            task.stage_timings_json = json.dumps(
+                {"total_ms": elapsed_ms, "mode": "mock" if is_mock else "comfyui"}
+            )
+            await db.commit()
+            await db.refresh(task)
+            return task
+        except Exception as exc:
+            task.status = "failed"
+            task.error_message = str(exc)
+            task.completed_at = utcnow()
+            await db.commit()
+            await db.refresh(task)
+            return task
+
+    async def _archive_mock_local_asset(
+        self,
+        db: AsyncSession,
+        task: StudioTask,
+        snap: Dict[str, Any],
+        account_name: str,
+    ) -> GalleryAsset:
+        wf = (
+            await db.execute(select(StudioWorkflow).where(StudioWorkflow.slug == task.workflow_slug))
+        ).scalar_one_or_none()
+        kind = "video" if (wf and wf.category == "video") else "image"
+        width = int(snap.get("width") or 1024)
+        height = int(snap.get("height") or 768)
+        seed = int(snap.get("seed") or 0)
+        duration = float(snap["actual_duration_sec"]) if snap.get("actual_duration_sec") else None
+
+        media_dir = _studio_media_dir()
+        asset_id = secrets.token_hex(6)
+        filename = f"{task.workflow_slug}_{asset_id}.svg"
+        content = _render_mock_svg_artifact(
+            title=task.title,
+            workflow_name=task.workflow_name,
+            prompt=task.prompt,
+            width=width,
+            height=height,
+            seed=seed,
+            kind=kind,
+        )
+        file_path = media_dir / filename
+        file_path.write_bytes(content)
+
+        sidecar_path = media_dir / f"{asset_id}.json"
+        sidecar_path.write_text(
+            json.dumps(
+                {
+                    "id": asset_id,
+                    "task_id": task.id,
+                    "workflow_slug": task.workflow_slug,
+                    "prompt": task.prompt,
+                    "negative_prompt": task.negative_prompt,
+                    "params": {k: v for k, v in snap.items() if k != "_alignment_notes"},
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+        asset = GalleryAsset(
+            id=asset_id,
+            project_id=task.project_id,
+            task_id=task.id,
+            runtime_id=task.runtime_id or "",
+            account_name=account_name or "offline-mock",
+            workflow_slug=task.workflow_slug,
+            workflow_name=task.workflow_name,
+            kind=kind,
+            filename=filename,
+            local_path=str(file_path),
+            remote_url="",
+            mime_type="image/svg+xml",
+            width=width,
+            height=height,
+            duration_sec=duration,
+            file_size_bytes=len(content),
+            prompt=task.prompt,
+            negative_prompt=task.negative_prompt,
+            params_json=json.dumps(
+                {k: v for k, v in snap.items() if k != "_alignment_notes"}, ensure_ascii=False
+            ),
+            tags_json=wf.tags_json if wf else "[]",
+        )
+        db.add(asset)
+        await db.flush()
+        return asset
+
+    async def _archive_outputs_for_task(
+        self,
+        db: AsyncSession,
+        task: StudioTask,
+        snap: Dict[str, Any],
+        account_name: str,
+        outputs: List[Any],
+        is_mock: bool = False,
+    ) -> List[GalleryAsset]:
+        if is_mock:
+            asset = await self._archive_mock_local_asset(db, task, snap, account_name)
+            if outputs:
+                asset.remote_url = outputs[0].view_url
+            return [asset]
+
+        created: List[GalleryAsset] = []
+        width = int(snap.get("width") or 1024)
+        height = int(snap.get("height") or 768)
+        duration = float(snap["actual_duration_sec"]) if snap.get("actual_duration_sec") else None
+        for out in outputs:
+            mime = "video/mp4" if out.kind == "video" else "image/png"
+            asset = GalleryAsset(
+                project_id=task.project_id,
+                task_id=task.id,
+                runtime_id=task.runtime_id or "",
+                account_name=account_name,
+                workflow_slug=task.workflow_slug,
+                workflow_name=task.workflow_name,
+                kind=out.kind,
+                filename=out.filename,
+                local_path="",
+                remote_url=out.view_url,
+                mime_type=mime,
+                width=width,
+                height=height,
+                duration_sec=duration,
+                file_size_bytes=0,
+                prompt=task.prompt,
+                negative_prompt=task.negative_prompt,
+                params_json=json.dumps(
+                    {k: v for k, v in snap.items() if k != "_alignment_notes"}, ensure_ascii=False
+                ),
+                tags_json="[]",
+            )
+            db.add(asset)
+            created.append(asset)
+        await db.flush()
+        return created
+
+    async def save_uploaded_asset(
+        self,
+        db: AsyncSession,
+        *,
+        filename: str,
+        content: bytes,
+        content_type: str,
+        project_id: Optional[str] = None,
+        kind: str = "image",
+        prompt: str = "",
+    ) -> GalleryAsset:
+        proj = await self.resolve_or_create_project(db, project_id=project_id)
+        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", Path(filename or "upload.png").name)
+        asset_id = secrets.token_hex(6)
+        stored_name = f"{asset_id}_{safe_name}"
+        media_dir = _studio_media_dir()
+        path = media_dir / stored_name
+        path.write_bytes(content)
+
+        inferred_kind = kind
+        low = safe_name.lower()
+        if low.endswith((".mp4", ".webm", ".mov")):
+            inferred_kind = "video"
+        elif low.endswith(".gif"):
+            inferred_kind = "gif"
+
+        asset = GalleryAsset(
+            id=asset_id,
+            project_id=proj.id if proj else None,
+            kind=inferred_kind,
+            filename=safe_name,
+            local_path=str(path),
+            mime_type=content_type or "application/octet-stream",
+            file_size_bytes=len(content),
+            prompt=prompt,
+            workflow_slug="upload",
+            workflow_name="本地上传 / 蒙版素材",
+            params_json="{}",
+            tags_json=json.dumps([inferred_kind]),
+        )
+        db.add(asset)
+        await db.commit()
+        await db.refresh(asset)
+        return asset
+
+    async def build_gallery_zip(
+        self,
+        db: AsyncSession,
+        asset_ids: List[str],
+        include_metadata_json: bool = True,
+    ) -> bytes:
+        assets = (
+            await db.execute(select(GalleryAsset).where(GalleryAsset.id.in_(asset_ids)))
+        ).scalars().all()
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for asset in assets:
+                if asset.local_path and Path(asset.local_path).is_file():
+                    zf.write(asset.local_path, arcname=f"{asset.id}_{asset.filename}")
+                if include_metadata_json:
+                    meta = {
+                        "id": asset.id,
+                        "filename": asset.filename,
+                        "kind": asset.kind,
+                        "workflow_slug": asset.workflow_slug,
+                        "workflow_name": asset.workflow_name,
+                        "account_name": asset.account_name,
+                        "prompt": asset.prompt,
+                        "negative_prompt": asset.negative_prompt,
+                        "params": _safe_json_loads(asset.params_json, {}),
+                        "remote_url": asset.remote_url,
+                        "created_at": asset.created_at.isoformat() if asset.created_at else None,
+                    }
+                    zf.writestr(
+                        f"{asset.id}.json",
+                        json.dumps(meta, ensure_ascii=False, indent=2),
+                    )
+        return buf.getvalue()
+
+    def read_asset_b64(self, asset: GalleryAsset) -> str:
+        if asset.local_path and Path(asset.local_path).is_file():
+            return base64.b64encode(Path(asset.local_path).read_bytes()).decode("ascii")
+        return ""
+
+
+studio_service = StudioService()

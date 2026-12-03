@@ -1,0 +1,38 @@
+# Environment & secrets
+.env
+.env.local
+.env.*.local
+
+# Persistent runtime data & SQLite databases
+data/
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Python virtual environments & caches
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Frontend dependencies & compiled static assets
+backend/static/
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.log

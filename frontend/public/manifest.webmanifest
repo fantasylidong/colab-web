@@ -1,0 +1,18 @@
+{
+  "name": "Colab Web Studio",
+  "short_name": "ColabStudio",
+  "description": "多账户 Google Colab GPU 编排控制台、AI 推理网关与离线创作工坊",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#090d16",
+  "theme_color": "#090d16",
+  "orientation": "any",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

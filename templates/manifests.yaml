@@ -1,0 +1,145 @@
+cu_rates_per_hour:
+  H100: 18.0
+  G4: 8.7
+  A100: 10.6
+  L4: 4.8
+  T4: 1.9
+  CPU: 0.1
+
+notebooks:
+  ComfyUI_PRO6000_Video_Studio.ipynb:
+    title: "ComfyUI PRO 6000 文生视频工作站"
+    description: "面向 Google Colab Pro+/Ultra (G4 RTX PRO 6000 96GB / H100 / A100) 优化的 ComfyUI 视频生成工作站，支持 Wan 2.2、MiniMax H3、LTX-2.5、HunyuanVideo 1.5 与 Google Drive 30TB 持久化。"
+    default_gpu: G4
+    default_port: 8188
+    service_type: comfyui
+    health_path: /system_stats
+    requires_drive: true
+    startup_cells: [1, 2, 3, 4, 6]
+    actions:
+      - name: download_custom_lora
+        label: "下载自定义 LoRA / 模型"
+        description: "单独运行 Cell 5 从 Hugging Face 或直链下载额外 LoRA / 权重到指定模型目录，无需重启整台机器。"
+        cells: [5]
+        default_params:
+          DOWNLOAD_SOURCE: "HuggingFace 仓库文件"
+          TARGET_FOLDER: "loras"
+        exposed_params: [DOWNLOAD_SOURCE, TARGET_FOLDER, HF_REPO_ID, HF_FILE_PATH, DIRECT_URL, CUSTOM_FILENAME]
+      - name: inspect_drive_storage
+        label: "查看磁盘与最新视频"
+        description: "单独运行 Cell 7 查看本地 SSD 与 Google Drive 占用、模型库体积及最近生成的视频。"
+        cells: [7]
+        default_params:
+          ACTION: "查看磁盘占用、网盘模型库与最近生成的视频"
+        exposed_params: [ACTION]
+      - name: save_plugin_snapshot
+        label: "保存 ComfyUI 插件快照"
+        description: "将当前 ComfyUI 本体、新装自定义节点与 pip 缓存重新打包保存到 Google Drive。"
+        cells: [7]
+        default_params:
+          ACTION: "保存当前 ComfyUI 插件快照到 Google Drive"
+        exposed_params: [ACTION]
+      - name: cleanup_local_cache
+        label: "清理本地 SSD 临时缓存"
+        description: "释放 Colab 本地 SSD 临时模型副本并自动恢复 Google Drive 直连软链接（不删网盘文件）。"
+        cells: [7]
+        default_params:
+          ACTION: "清理 Colab 本地 SSD 模型副本并恢复网盘直连软链接"
+          CONFIRM_DELETE_LOCAL_MODELS: true
+        exposed_params: [ACTION, CONFIRM_DELETE_LOCAL_MODELS]
+      - name: restart_comfyui
+        label: "重启 ComfyUI 服务"
+        description: "重新执行 Cell 6 启动 ComfyUI 服务与公网隧道。"
+        cells: [6]
+        exposed_params: [ACCESS_METHOD, VRAM_MODE, ENABLE_FP16_ACCUMULATION, PORT, IDLE_SHUTDOWN_MINUTES]
+
+  LlamaCPP_H100_GGUF_Station.ipynb:
+    title: "llama.cpp H100 GGUF 大模型工作站"
+    description: "基于 llama-server 的 H100 / A100 / G4 GGUF 推理工作站，支持 Qwen3.8-40B / GLM-5.3-Flash 与任意 HF GGUF，提供网页聊天、OpenAI /v1 与 Anthropic /v1/messages 双兼容接口。"
+    default_gpu: H100
+    default_port: 8080
+    service_type: llamacpp
+    health_path: /health
+    requires_drive: false
+    startup_cells: [1, 2, 3, 4]
+    actions:
+      - name: switch_model
+        label: "热切换 GGUF 模型"
+        description: "运行 Cell 3 + Cell 4 拉取新预设或自定义 HF GGUF 模型并重启 llama-server。"
+        cells: [3, 4]
+        exposed_params: [MODEL_PRESET, CUSTOM_HF_REPO_OR_URL, CUSTOM_QUANT_KEYWORD, ENABLE_VISION_MMPROJ, CTX_SIZE, KV_CACHE_TYPE, OFFLOAD_MODE]
+      - name: benchmark_speed
+        label: "测速与连通性压测"
+        description: "执行 Cell 5 发送测试提示词并输出生成吞吐速度 (tok/s)。"
+        cells: [5]
+        exposed_params: [TEST_PROMPT, SAVE_RESULT_TO_DRIVE]
+      - name: inspect_status
+        label: "查看显存与服务状态"
+        description: "执行 Cell 6 输出当前显存、内存与公网 OpenAI / Anthropic 端点信息。"
+        cells: [6]
+        default_params:
+          ACTION: "查看显存、内存与公网连接信息"
+        exposed_params: [ACTION]
+      - name: stop_llama_server
+        label: "停止 llama-server 进程"
+        description: "优雅停止远端 llama-server 服务（保持 Colab VM 存活便于换模型）。"
+        cells: [6]
+        default_params:
+          ACTION: "停止 llama-server 服务"
+        exposed_params: [ACTION]
+
+  vLLM_H100_Coding_Station.ipynb:
+    title: "vLLM H100 超长上下文编程工作站"
+    description: "面向 H100 / A100 / G4 打造的通用 vLLM OpenAI 兼容推理与编程工作站，支持 FP8 量化、FP8 KV Cache、Prefix Caching 与任意 Hugging Face 仓库。"
+    default_gpu: H100
+    default_port: 8000
+    service_type: vllm
+    health_path: /v1/models
+    requires_drive: false
+    startup_cells: [1, 2, 3, 4]
+    actions:
+      - name: switch_model
+        label: "热切换 Hugging Face 模型"
+        description: "运行 Cell 3 + Cell 4 切换新模型 ID / 量化与上下文配置并重启 vLLM 服务。"
+        cells: [3, 4]
+        exposed_params: [MODEL_INPUT, MAX_MODEL_LEN, QUANTIZATION_MODE, KV_CACHE_DTYPE, GPU_MEMORY_UTILIZATION, TOOL_CALL_PARSER, REASONING_PARSER]
+      - name: benchmark_speed
+        label: "测速与代码生成压测"
+        description: "执行 Cell 5 测试 OpenAI API 连通性与代码生成吞吐速度 (tok/s)。"
+        cells: [5]
+        exposed_params: [TEST_PROMPT]
+      - name: launch_gradio_ui
+        label: "启动多模态 Gradio 网页"
+        description: "执行 Cell 6 拉起可选多模态编程与看图 Gradio 交互界面。"
+        cells: [6]
+        exposed_params: [SYSTEM_PRESET, DEFAULT_TEMPERATURE, DEFAULT_MAX_TOKENS]
+      - name: inspect_status
+        label: "查看显存与公网 API 状态"
+        description: "执行 Cell 7 查看 GPU 显存占用与公网 API 端点信息。"
+        cells: [7]
+        default_params:
+          ACTION: "查看显存占用与公网 API 连接信息"
+        exposed_params: [ACTION]
+      - name: stop_vllm_service
+        label: "停止 vLLM 进程"
+        description: "仅停掉远端 vLLM 服务进程，不销毁 Colab VM。"
+        cells: [7]
+        default_params:
+          ACTION: "停止服务"
+        exposed_params: [ACTION]
+
+  hello_gpu_test.ipynb:
+    title: "Hello GPU 快速连通性测试"
+    description: "轻量级 3 单元格示例 Notebook：检测 GPU/环境参数并启动最小 Python HTTP /health 服务，用于快速验证多账户调度与隧道链路。"
+    default_gpu: T4
+    default_port: 8000
+    service_type: generic
+    health_path: /health
+    requires_drive: false
+    startup_cells: [1, 2]
+    actions:
+      - name: run_gpu_check
+        label: "重新运行 GPU 检测"
+        description: "仅执行 Cell 1 输出 GPU 硬件与自定义问候语。"
+        cells: [1]
+        exposed_params: [GREETING]

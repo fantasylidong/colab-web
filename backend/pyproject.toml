@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "colab-web"
+version = "0.1.0"
+description = "Self-hosted multi-account Google Colab WebUI orchestrator with Cloudflare Tunnel ingress and conversation-level account binding"
+readme = "../README.md"
+license = { text = "AGPL-3.0-or-later" }
+requires-python = ">=3.10"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+pythonpath = ["."]

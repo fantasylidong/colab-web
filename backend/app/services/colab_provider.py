@@ -1,0 +1,860 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import shlex
+import shutil
+import socket
+import uuid
+from abc import ABC, abstractmethod
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Tuple
+
+from ..config import get_settings
+from ..models import ColabAccount
+from ..schemas import RuntimeMetricsResponse
+from .oauth_service import oauth_service
+
+LogCallback = Callable[[str], Awaitable[None]]
+AuthUrlCallback = Callable[[str], Awaitable[None]]
+WaitForCodeCallback = Callable[[], Awaitable[str]]
+
+GOOGLE_AUTH_URL_RE = re.compile(r"(https://accounts\.google\.com/[^\s\"'<>]+)")
+
+
+def _find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _extract_last_user_text(messages: List[Dict[str, Any]]) -> str:
+    """Extract readable text from the latest user message (OpenAI or Anthropic format)."""
+    if not messages:
+        return ""
+
+    def _flatten_content(content: Any) -> str:
+        if isinstance(content, str):
+            return content.strip()
+        if isinstance(content, list):
+            parts: List[str] = []
+            for block in content:
+                if isinstance(block, str):
+                    parts.append(block)
+                elif isinstance(block, dict):
+                    text = block.get("text") or block.get("content") or ""
+                    if isinstance(text, str):
+                        parts.append(text)
+            return " ".join(p.strip() for p in parts if p and p.strip())
+        return str(content).strip()
+
+    for msg in reversed(messages):
+        if isinstance(msg, dict) and msg.get("role") == "user":
+            text = _flatten_content(msg.get("content", ""))
+            if text:
+                return text
+
+    last = messages[-1]
+    if isinstance(last, dict):
+        return _flatten_content(last.get("content", ""))
+    return str(last)
+
+
+def _ephemeral_adc_base_dir() -> Path:
+    """Prefer RAM-backed /dev/shm on Linux when writable, else settings.data_dir/tmp."""
+    if os.name == "posix":
+        shm = Path("/dev/shm")
+        if shm.is_dir() and os.access(shm, os.W_OK):
+            base = shm / "colab-web-adc"
+            base.mkdir(parents=True, exist_ok=True)
+            return base
+    base = get_settings().data_dir / "tmp"
+    base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
+class BaseColabProvider(ABC):
+    """Abstract interface for executing Colab sessions (real CLI or local mock)."""
+
+    @abstractmethod
+    async def create_session(
+        self,
+        account: ColabAccount,
+        session_name: str,
+        gpu_type: str,
+        high_mem: bool,
+        on_log: LogCallback,
+    ) -> None:
+        raise NotImplementedError
+
+    @abstractmethod
+    async def mount_drive(
+        self,
+        account: ColabAccount,
+        session_name: str,
+        on_log: LogCallback,
+        on_auth_url: AuthUrlCallback,
+        wait_for_code: WaitForCodeCallback,
+    ) -> None:
+        raise NotImplementedError
+
+    @abstractmethod
+    async def exec_notebook(
+        self,
+        account: ColabAccount,
+        session_name: str,
+        notebook_path: Path,
+        on_log: LogCallback,
+        cf_tunnel_token: str = "",
+        cf_mode: str = "none",
+    ) -> None:
+        raise NotImplementedError
+
+    @abstractmethod
+    async def exec_code(
+        self,
+        account: ColabAccount,
+        session_name: str,
+        code: str,
+        on_log: LogCallback,
+    ) -> Tuple[int, str]:
+        raise NotImplementedError
+
+    @abstractmethod
+    async def start_port_forward(
+        self,
+        account: ColabAccount,
+        session_name: str,
+        remote_port: int,
+        on_log: LogCallback,
+    ) -> Tuple[int, Optional[asyncio.subprocess.Process]]:
+        raise NotImplementedError
+
+    @abstractmethod
+    async def probe_gpu_metrics(
+        self,
+        account: ColabAccount,
+        session_name: str,
+        runtime_id: str = "",
+        gpu_type: str = "",
+    ) -> RuntimeMetricsResponse:
+        raise NotImplementedError
+
+    @abstractmethod
+    async def stop_session(
+        self,
+        account: ColabAccount,
+        session_name: str,
+        on_log: LogCallback,
+    ) -> None:
+        raise NotImplementedError
+
+
+class RealColabCLIProvider(BaseColabProvider):
+    """Wraps google-colab-cli with strict per-account ADC & session config isolation."""
+
+    def _sessions_config_path(self, account: ColabAccount) -> Path:
+        account_dir = get_settings().data_dir / "accounts" / account.id
+        account_dir.mkdir(parents=True, exist_ok=True)
+        return account_dir / "sessions.json"
+
+    @asynccontextmanager
+    async def _isolated_cli_env(
+        self, account: ColabAccount
+    ) -> AsyncIterator[Tuple[str, Path, Dict[str, str]]]:
+        settings = get_settings()
+        tmp_dir = _ephemeral_adc_base_dir() / f"adc_{account.id}_{uuid.uuid4().hex[:10]}"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            adc_path = oauth_service.materialize_adc_file(account, tmp_dir)
+            sessions_path = self._sessions_config_path(account)
+            env = os.environ.copy()
+            env["GOOGLE_APPLICATION_CREDENTIALS"] = str(adc_path)
+            env["PYTHONUNBUFFERED"] = "1"
+            yield settings.colab_cli_bin, sessions_path, env
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    async def _run_streaming(
+        self,
+        cmd: List[str],
+        env: Dict[str, str],
+        on_log: LogCallback,
+    ) -> Tuple[int, List[str]]:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            env=env,
+        )
+        lines: List[str] = []
+        assert proc.stdout is not None
+        while True:
+            raw = await proc.stdout.readline()
+            if not raw:
+                break
+            line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+            if line:
+                lines.append(line)
+                await on_log(line)
+        rc = await proc.wait()
+        return rc, lines
+
+    async def create_session(
+        self,
+        account: ColabAccount,
+        session_name: str,
+        gpu_type: str,
+        high_mem: bool,
+        on_log: LogCallback,
+    ) -> None:
+        async with self._isolated_cli_env(account) as (cli_bin, sessions_path, env):
+            base_cmd = [
+                cli_bin,
+                "--auth=adc",
+                "--config",
+                str(sessions_path),
+                "new",
+                "-s",
+                session_name,
+                "--gpu",
+                gpu_type,
+            ]
+            cmd = list(base_cmd)
+            if high_mem:
+                cmd.append("--high-mem")
+
+            await on_log(
+                f"[colab-cli] Creating session '{session_name}' (gpu={gpu_type}, high_mem={high_mem}) for account '{account.name}'"
+            )
+            rc, lines = await self._run_streaming(cmd, env, on_log)
+
+            if rc != 0 and high_mem:
+                combined = "\n".join(lines).lower()
+                if "high-mem" in combined and (
+                    "unrecognized" in combined
+                    or "no such option" in combined
+                    or "unknown" in combined
+                    or "usage:" in combined
+                ):
+                    await on_log(
+                        "[colab-cli] CLI version does not support --high-mem; retrying without --high-mem..."
+                    )
+                    rc, lines = await self._run_streaming(base_cmd, env, on_log)
+
+            if rc != 0:
+                tail = " | ".join(lines[-5:]) if lines else "no output"
+                raise RuntimeError(f"colab new failed (exit {rc}): {tail}")
+
+    async def mount_drive(
+        self,
+        account: ColabAccount,
+        session_name: str,
+        on_log: LogCallback,
+        on_auth_url: AuthUrlCallback,
+        wait_for_code: WaitForCodeCallback,
+    ) -> None:
+        async with self._isolated_cli_env(account) as (cli_bin, sessions_path, env):
+            cmd = [
+                cli_bin,
+                "--auth=adc",
+                "--config",
+                str(sessions_path),
+                "drivemount",
+                "-s",
+                session_name,
+            ]
+            await on_log(f"[colab-cli] Mounting Google Drive for session '{session_name}'...")
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                env=env,
+            )
+            assert proc.stdout is not None
+            assert proc.stdin is not None
+
+            lines: List[str] = []
+            auth_triggered = False
+            code_task: Optional[asyncio.Task[None]] = None
+
+            async def _deliver_auth_code() -> None:
+                code = await wait_for_code()
+                if not code or not code.strip():
+                    raise ValueError("Drive authorization code cannot be empty")
+                if proc.stdin is not None and not proc.stdin.is_closing():
+                    proc.stdin.write((code.strip() + "\n").encode("utf-8"))
+                    await proc.stdin.drain()
+                    await on_log("[colab-cli] Submitted Google Drive authorization code.")
+
+            try:
+                buffer = ""
+                while True:
+                    chunk = await proc.stdout.read(1024)
+                    if not chunk:
+                        if buffer.strip():
+                            lines.append(buffer.strip())
+                            await on_log(buffer.strip())
+                        break
+                    decoded = chunk.decode("utf-8", errors="replace")
+                    buffer += decoded
+
+                    while "\n" in buffer or "\r" in buffer:
+                        split_idx = min(
+                            i for i in (buffer.find("\n"), buffer.find("\r")) if i != -1
+                        )
+                        line = buffer[:split_idx].strip()
+                        buffer = buffer[split_idx + 1 :]
+                        if not line:
+                            continue
+                        lines.append(line)
+                        await on_log(line)
+                        if not auth_triggered:
+                            match = GOOGLE_AUTH_URL_RE.search(line)
+                            if match:
+                                auth_triggered = True
+                                url = match.group(1)
+                                await on_auth_url(url)
+                                code_task = asyncio.create_task(_deliver_auth_code())
+
+                    if not auth_triggered:
+                        match = GOOGLE_AUTH_URL_RE.search(buffer)
+                        if match:
+                            auth_triggered = True
+                            url = match.group(1)
+                            await on_log(buffer.strip())
+                            lines.append(buffer.strip())
+                            buffer = ""
+                            await on_auth_url(url)
+                            code_task = asyncio.create_task(_deliver_auth_code())
+
+                if code_task is not None:
+                    await code_task
+                rc = await proc.wait()
+            except BaseException:
+                if code_task is not None and not code_task.done():
+                    code_task.cancel()
+                if proc.returncode is None:
+                    try:
+                        proc.kill()
+                        await proc.wait()
+                    except ProcessLookupError:
+                        pass
+                raise
+
+            if rc != 0:
+                tail = " | ".join(lines[-5:]) if lines else "no output"
+                raise RuntimeError(f"colab drivemount failed (exit {rc}): {tail}")
+
+    async def exec_notebook(
+        self,
+        account: ColabAccount,
+        session_name: str,
+        notebook_path: Path,
+        on_log: LogCallback,
+        cf_tunnel_token: str = "",
+        cf_mode: str = "none",
+    ) -> None:
+        async with self._isolated_cli_env(account) as (cli_bin, sessions_path, env):
+            cmd = [
+                cli_bin,
+                "--auth=adc",
+                "--config",
+                str(sessions_path),
+                "exec",
+                "-s",
+                session_name,
+                "-f",
+                str(notebook_path),
+            ]
+            await on_log(
+                f"[colab-cli] Executing patched notebook '{notebook_path.name}' on session '{session_name}'..."
+            )
+            rc, lines = await self._run_streaming(cmd, env, on_log)
+            if rc != 0:
+                tail = " | ".join(lines[-5:]) if lines else "no output"
+                raise RuntimeError(f"colab exec failed (exit {rc}): {tail}")
+
+            if cf_tunnel_token and cf_mode == "direct_tunnel":
+                combined = "\n".join(lines).lower()
+                already_started = any(
+                    marker in combined
+                    for marker in (
+                        "registered tunnel connection",
+                        "cloudflared tunnel run",
+                        "colab_web_cf_started",
+                    )
+                )
+                if not already_started:
+                    await on_log(
+                        "[colab-cli] Ensuring remote cloudflared direct tunnel is running in Colab VM..."
+                    )
+                    quoted_token = shlex.quote(cf_tunnel_token)
+                    remote_script = (
+                        "if ! command -v cloudflared >/dev/null 2>&1; then "
+                        "curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 "
+                        "-o /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared; fi; "
+                        "if ! pgrep -f 'cloudflared tunnel' >/dev/null 2>&1; then "
+                        f"nohup cloudflared tunnel --no-autoupdate run --token {quoted_token} "
+                        ">/tmp/colab_web_cloudflared.log 2>&1 & fi; echo CLOUDFLARED_READY"
+                    )
+                    ssh_cmd = [
+                        cli_bin,
+                        "--auth=adc",
+                        "--config",
+                        str(sessions_path),
+                        "ssh",
+                        "-s",
+                        session_name,
+                        "--",
+                        "bash",
+                        "-lc",
+                        remote_script,
+                    ]
+                    cf_rc, _ = await self._run_streaming(ssh_cmd, env, on_log)
+                    if cf_rc != 0:
+                        await on_log(
+                            f"[colab-cli] Warning: remote cloudflared startup returned exit code {cf_rc}"
+                        )
+
+    async def exec_code(
+        self,
+        account: ColabAccount,
+        session_name: str,
+        code: str,
+        on_log: LogCallback,
+    ) -> Tuple[int, str]:
+        async with self._isolated_cli_env(account) as (cli_bin, sessions_path, env):
+            cmd = [
+                cli_bin,
+                "--auth=adc",
+                "--config",
+                str(sessions_path),
+                "exec",
+                "-s",
+                session_name,
+            ]
+            await on_log(
+                f"[colab-cli] Executing ad-hoc code ({len(code)} chars) on session '{session_name}'..."
+            )
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                env=env,
+            )
+            assert proc.stdin is not None and proc.stdout is not None
+            proc.stdin.write(code.encode("utf-8"))
+            if not code.endswith("\n"):
+                proc.stdin.write(b"\n")
+            await proc.stdin.drain()
+            proc.stdin.close()
+
+            lines: List[str] = []
+            while True:
+                raw = await proc.stdout.readline()
+                if not raw:
+                    break
+                line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                if line:
+                    lines.append(line)
+                    await on_log(line)
+            rc = await proc.wait()
+            return rc, "\n".join(lines)
+
+    async def start_port_forward(
+        self,
+        account: ColabAccount,
+        session_name: str,
+        remote_port: int,
+        on_log: LogCallback,
+    ) -> Tuple[int, Optional[asyncio.subprocess.Process]]:
+        settings = get_settings()
+        local_port = _find_free_port()
+        sessions_path = self._sessions_config_path(account)
+
+        tmp_dir = _ephemeral_adc_base_dir() / f"pf_{account.id}_{uuid.uuid4().hex[:10]}"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            adc_path = oauth_service.materialize_adc_file(account, tmp_dir)
+            env = os.environ.copy()
+            env["GOOGLE_APPLICATION_CREDENTIALS"] = str(adc_path)
+
+            proxy_cmd = (
+                f'"{settings.colab_cli_bin}" --auth=adc '
+                f'--config "{sessions_path}" ssh --proxy-mode -s {session_name}'
+            )
+            ssh_cmd = [
+                "ssh",
+                "-o",
+                "StrictHostKeyChecking=no",
+                "-o",
+                "UserKnownHostsFile=/dev/null",
+                "-o",
+                "ExitOnForwardFailure=yes",
+                "-o",
+                "ServerAliveInterval=30",
+                "-o",
+                f"ProxyCommand={proxy_cmd}",
+                "-N",
+                "-L",
+                f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}",
+                "colab",
+            ]
+            await on_log(
+                f"[colab-cli] Opening SSH port forward 127.0.0.1:{local_port} -> remote:{remote_port}"
+            )
+            proc = await asyncio.create_subprocess_exec(
+                *ssh_cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+            )
+        except Exception:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise
+
+        # Attach temp directory cleanup watcher once process terminates
+        async def _cleanup_on_exit() -> None:
+            try:
+                await proc.wait()
+            finally:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+
+        asyncio.create_task(_cleanup_on_exit())
+        setattr(proc, "_colab_adc_tmp_dir", tmp_dir)
+
+        await asyncio.sleep(0.5)
+        if proc.returncode is not None:
+            stderr_bytes = await proc.stderr.read() if proc.stderr else b""
+            stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise RuntimeError(
+                f"SSH port forward exited immediately (code {proc.returncode}): {stderr_text}"
+            )
+
+        return local_port, proc
+
+    async def probe_gpu_metrics(
+        self,
+        account: ColabAccount,
+        session_name: str,
+        runtime_id: str = "",
+        gpu_type: str = "",
+    ) -> RuntimeMetricsResponse:
+        async with self._isolated_cli_env(account) as (cli_bin, sessions_path, env):
+            cmd = [
+                cli_bin,
+                "--auth=adc",
+                "--config",
+                str(sessions_path),
+                "ssh",
+                "-s",
+                session_name,
+                "--",
+                "nvidia-smi",
+                "--query-gpu=name,memory.used,memory.total,utilization.gpu",
+                "--format=csv,noheader,nounits",
+            ]
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                env=env,
+            )
+            stdout_bytes, _ = await proc.communicate()
+            raw = stdout_bytes.decode("utf-8", errors="replace").strip()
+
+            gpu_name = ""
+            vram_used: Optional[int] = None
+            vram_total: Optional[int] = None
+            gpu_util: Optional[int] = None
+
+            for line in raw.splitlines():
+                parts = [p.strip() for p in line.split(",")]
+                if len(parts) >= 4:
+                    gpu_name = parts[0]
+                    try:
+                        vram_used = int(float(parts[1]))
+                    except ValueError:
+                        vram_used = None
+                    try:
+                        vram_total = int(float(parts[2]))
+                    except ValueError:
+                        vram_total = None
+                    try:
+                        gpu_util = int(float(parts[3]))
+                    except ValueError:
+                        gpu_util = None
+                    break
+
+            return RuntimeMetricsResponse(
+                runtime_id=runtime_id,
+                gpu_name=gpu_name,
+                vram_used_mb=vram_used,
+                vram_total_mb=vram_total,
+                gpu_util_pct=gpu_util,
+                raw_output=raw,
+            )
+
+    async def stop_session(
+        self,
+        account: ColabAccount,
+        session_name: str,
+        on_log: LogCallback,
+    ) -> None:
+        async with self._isolated_cli_env(account) as (cli_bin, sessions_path, env):
+            cmd = [
+                cli_bin,
+                "--auth=adc",
+                "--config",
+                str(sessions_path),
+                "stop",
+                "-s",
+                session_name,
+            ]
+            await on_log(f"[colab-cli] Stopping session '{session_name}'...")
+            rc, lines = await self._run_streaming(cmd, env, on_log)
+            if rc != 0:
+                tail = " | ".join(lines[-3:]) if lines else "no output"
+                await on_log(
+                    f"[colab-cli] Warning: colab stop exited with {rc}: {tail}"
+                )
+
+
+class MockColabProvider(BaseColabProvider):
+    """Deterministic, fast local simulator for development and automated testing."""
+
+    _GPU_SPECS: Dict[str, Tuple[str, int, int, int]] = {
+        "G4": ("NVIDIA RTX PRO 6000 96GB", 98304, 18432, 34),
+        "H100": ("NVIDIA H100 80GB HBM3", 81920, 42150, 62),
+        "A100": ("NVIDIA A100-SXM4-80GB", 81920, 31200, 48),
+        "L4": ("NVIDIA L4 24GB", 24576, 9216, 41),
+        "T4": ("Tesla T4 16GB", 15360, 4096, 27),
+        "CPU": ("Intel Xeon CPU (No GPU)", 0, 0, 12),
+    }
+
+    _session_registry: Dict[str, Dict[str, Any]] = {}
+
+    @classmethod
+    def _gpu_info(cls, gpu_type: str) -> Tuple[str, int, int, int]:
+        key = (gpu_type or "H100").strip().upper()
+        if key in cls._GPU_SPECS:
+            return cls._GPU_SPECS[key]
+        return (f"NVIDIA {key} GPU", 24576, 6144, 30)
+
+    async def create_session(
+        self,
+        account: ColabAccount,
+        session_name: str,
+        gpu_type: str,
+        high_mem: bool,
+        on_log: LogCallback,
+    ) -> None:
+        gpu_name, vram_total, vram_used, gpu_util = self._gpu_info(gpu_type)
+        self._session_registry[session_name] = {
+            "account_id": account.id,
+            "account_name": account.name,
+            "account_email": account.email,
+            "gpu_type": gpu_type,
+            "gpu_name": gpu_name,
+            "vram_total": vram_total,
+            "vram_used": vram_used,
+            "gpu_util": gpu_util,
+            "high_mem": high_mem,
+            "drive_mounted": False,
+        }
+        await on_log(
+            f"[mock] Authenticating isolated account '{account.name}' ({account.email or 'mock@colab.local'})..."
+        )
+        await asyncio.sleep(0.02)
+        await on_log(
+            f"[mock] Provisioning Colab runtime '{session_name}' (gpu={gpu_type}, high_mem={high_mem})..."
+        )
+        await asyncio.sleep(0.02)
+        await on_log(f"[mock] Assigned GPU: {gpu_name} ({vram_total} MiB VRAM)")
+        await on_log(f"[mock] Session '{session_name}' provisioned successfully.")
+
+    async def mount_drive(
+        self,
+        account: ColabAccount,
+        session_name: str,
+        on_log: LogCallback,
+        on_auth_url: AuthUrlCallback,
+        wait_for_code: WaitForCodeCallback,
+    ) -> None:
+        auth_url = (
+            f"https://accounts.google.com/o/oauth2/auth"
+            f"?mock_drive_session={session_name}&account={account.id}"
+        )
+        await on_log(f"[mock] Requesting Google Drive mount for session '{session_name}'...")
+        await on_log(f"[mock] Open this URL to authorize Drive access: {auth_url}")
+        await on_auth_url(auth_url)
+
+        code = await wait_for_code()
+        if not code or not code.strip():
+            raise ValueError("Google Drive authorization code cannot be empty")
+
+        await on_log(
+            f"[mock] Verified Drive OAuth code ({len(code.strip())} chars) for account '{account.name}'."
+        )
+        await asyncio.sleep(0.02)
+        if session_name in self._session_registry:
+            self._session_registry[session_name]["drive_mounted"] = True
+        await on_log("[mock] /content/drive/MyDrive mounted successfully.")
+
+    async def exec_notebook(
+        self,
+        account: ColabAccount,
+        session_name: str,
+        notebook_path: Path,
+        on_log: LogCallback,
+        cf_tunnel_token: str = "",
+        cf_mode: str = "none",
+    ) -> None:
+        cell_count = 0
+        detected_port = "8000"
+        has_api_key = False
+        try:
+            data = json.loads(notebook_path.read_text(encoding="utf-8"))
+            cells = data.get("cells", [])
+            cell_count = len(cells)
+            raw_text = json.dumps(cells)
+            port_match = re.search(r"COLAB_WEB_PORT['\"]?\s*\]\s*=\s*['\"](\d+)['\"]", raw_text)
+            if port_match:
+                detected_port = port_match.group(1)
+            has_api_key = "API_KEY" in raw_text
+        except Exception:
+            pass
+
+        await on_log(
+            f"[mock] Uploading patched notebook '{notebook_path.name}' ({cell_count} cells) to '{session_name}'..."
+        )
+        await asyncio.sleep(0.02)
+        await on_log(f"[mock] Running startup cells on '{session_name}'...")
+        await asyncio.sleep(0.02)
+        api_note = "API key injected" if has_api_key else "no API key"
+        await on_log(
+            f"[mock] Remote service listening on port {detected_port} ({api_note})."
+        )
+        if cf_tunnel_token and cf_mode == "direct_tunnel":
+            await on_log(
+                "[mock] Cloudflare direct tunnel agent connected (COLAB_WEB_CF_STARTED)."
+            )
+        await on_log(
+            '@@COLAB_WEB_EVENT:{"event":"service_ready","data":'
+            + json.dumps({"session": session_name, "port": int(detected_port)})
+            + "}"
+        )
+
+    async def exec_code(
+        self,
+        account: ColabAccount,
+        session_name: str,
+        code: str,
+        on_log: LogCallback,
+    ) -> Tuple[int, str]:
+        meta = self._session_registry.get(session_name, {})
+        gpu_name = meta.get("gpu_name") or "NVIDIA H100 80GB HBM3"
+        snippet_preview = code.strip().splitlines()[0][:80] if code.strip() else ""
+        await on_log(
+            f"[mock] exec_code on '{session_name}' (account={account.name}): {snippet_preview}"
+        )
+        await asyncio.sleep(0.02)
+        out_lines = [
+            f"[mock-exec] account={account.name} session={session_name} gpu={gpu_name}",
+        ]
+        for line in code.splitlines():
+            if "@@COLAB_WEB_EVENT:" in line:
+                idx = line.find("@@COLAB_WEB_EVENT:")
+                candidate = line[idx:].strip().strip("'\")")
+                out_lines.append(candidate)
+        if "nvidia-smi" in code.lower() or "cuda" in code.lower():
+            out_lines.append(f"CUDA available: True | Device: {gpu_name}")
+        elif "workflows" in code.lower():
+            out_lines.append("Found 6 synced ComfyUI workflows")
+        else:
+            out_lines.append(f"Executed {len(code.splitlines())} line(s) successfully.")
+        for l in out_lines:
+            await on_log(l)
+        return 0, "\n".join(out_lines)
+
+    async def start_port_forward(
+        self,
+        account: ColabAccount,
+        session_name: str,
+        remote_port: int,
+        on_log: LogCallback,
+    ) -> Tuple[int, Optional[asyncio.subprocess.Process]]:
+        local_port = _find_free_port()
+        await on_log(
+            f"[mock] Simulated local port forward 127.0.0.1:{local_port} -> remote:{remote_port}"
+        )
+        return local_port, None
+
+    async def probe_gpu_metrics(
+        self,
+        account: ColabAccount,
+        session_name: str,
+        runtime_id: str = "",
+        gpu_type: str = "",
+    ) -> RuntimeMetricsResponse:
+        meta = self._session_registry.get(session_name, {})
+        effective_gpu = meta.get("gpu_type") or gpu_type or "H100"
+        gpu_name, vram_total, vram_used, gpu_util = self._gpu_info(effective_gpu)
+        raw = f"{gpu_name}, {vram_used}, {vram_total}, {gpu_util}"
+        return RuntimeMetricsResponse(
+            runtime_id=runtime_id,
+            gpu_name=gpu_name,
+            vram_used_mb=vram_used,
+            vram_total_mb=vram_total,
+            gpu_util_pct=gpu_util,
+            raw_output=raw,
+        )
+
+    async def stop_session(
+        self,
+        account: ColabAccount,
+        session_name: str,
+        on_log: LogCallback,
+    ) -> None:
+        await on_log(f"[mock] Stopping Colab session '{session_name}'...")
+        self._session_registry.pop(session_name, None)
+        await asyncio.sleep(0.01)
+        await on_log(f"[mock] Session '{session_name}' stopped cleanly.")
+
+    @staticmethod
+    def mock_chat_completion(
+        account_name: str,
+        account_email: str,
+        runtime_session: str,
+        model: str,
+        messages: List[Dict[str, Any]],
+        gpu_type: str = "",
+    ) -> str:
+        meta = MockColabProvider._session_registry.get(runtime_session, {})
+        effective_gpu = gpu_type or meta.get("gpu_type") or "H100"
+        gpu_name = meta.get("gpu_name") or MockColabProvider._gpu_info(effective_gpu)[0]
+        user_prompt = _extract_last_user_text(messages)
+        email_part = f" <{account_email}>" if account_email else ""
+        return (
+            f"[Colab Mock | Account: {account_name}{email_part} | "
+            f"Session: {runtime_session} | GPU: {effective_gpu} ({gpu_name}) | "
+            f"Model: {model}] Reply: {user_prompt}"
+        )
+
+
+_real_provider = RealColabCLIProvider()
+_mock_provider = MockColabProvider()
+
+
+def get_colab_provider() -> BaseColabProvider:
+    mode = get_settings().colab_provider.strip().lower()
+    if mode == "mock":
+        return _mock_provider
+    return _real_provider

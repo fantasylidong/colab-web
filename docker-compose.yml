@@ -1,0 +1,30 @@
+services:
+  colab-web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: colab-web
+    ports:
+      - "8000:8000"
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - ./data:/app/data
+      - ./notebooks:/app/notebooks
+      - ./templates:/app/templates
+      # 可选：挂载上级目录中的现成 .ipynb 笔记本（例如 ComfyUI / vLLM / LlamaCPP），
+      # 取消注释后请在 .env 中配置 EXTRA_NOTEBOOKS_DIRS=/app/extra-notebooks
+      # - ../:/app/extra-notebooks:ro
+    shm_size: "256m"
+    restart: unless-stopped
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: colab-web-cloudflared
+    profiles:
+      - tunnel
+    command: tunnel --no-autoupdate run --token ${CF_CONTROL_PLANE_TUNNEL_TOKEN}
+    depends_on:
+      - colab-web
+    restart: unless-stopped
