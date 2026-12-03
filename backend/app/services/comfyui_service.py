@@ -4,8 +4,9 @@ import asyncio
 import copy
 import json
 import secrets
+import time
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -19,6 +20,12 @@ from ..schemas import (
     ComfyQueueWorkflowRequest,
     ComfyQueueWorkflowResponse,
     ComfyWorkflowInfo,
+)
+from .comfy_graph import (
+    WorkflowConversionError,
+    convert_ui_workflow,
+    is_ui_workflow,
+    patch_prompt_graph,
 )
 from .orchestrator import orchestrator
 
@@ -55,123 +62,34 @@ DEFAULT_MOCK_WORKFLOW_GRAPH: Dict[str, Any] = {
 }
 
 
-def patch_comfyui_workflow(
-    graph: Dict[str, Any],
-    *,
-    positive_prompt: Optional[str] = None,
-    negative_prompt: Optional[str] = None,
-    seed: Optional[int] = None,
-    steps: Optional[int] = None,
-    width: Optional[int] = None,
-    height: Optional[int] = None,
-    frames: Optional[int] = None,
-    node_overrides: Optional[Dict[str, Any]] = None,
-) -> Tuple[Dict[str, Any], List[str]]:
-    """Patch a ComfyUI API-format prompt graph by semantic roles and/or explicit dot-path overrides."""
-    patched = copy.deepcopy(graph)
-    changes: List[str] = []
+# Kept under its historical name: callers patch API graphs by semantic role (see comfy_graph).
+patch_comfyui_workflow = patch_prompt_graph
 
-    def _node_title(node: Dict[str, Any]) -> str:
-        meta = node.get("_meta")
-        if isinstance(meta, dict):
-            return str(meta.get("title") or "").lower()
-        return ""
+_OBJECT_INFO_TTL_SECONDS = 600.0
 
-    # 1. Semantic patching
-    pos_done = False
-    neg_done = False
-    text_candidates: List[Tuple[str, Dict[str, Any], str]] = []
 
-    for node_id, node in patched.items():
-        if not isinstance(node, dict):
-            continue
-        cls = str(node.get("class_type") or "")
-        cls_low = cls.lower()
-        inputs = node.get("inputs")
-        if not isinstance(inputs, dict):
-            continue
-        title = _node_title(node)
-
-        # Collect text prompt nodes
-        if ("cliptextencode" in cls_low or "prompt" in cls_low or "textencode" in cls_low) and (
-            "text" in inputs or "prompt" in inputs
-        ):
-            key = "text" if "text" in inputs else "prompt"
-            text_candidates.append((node_id, node, key))
-            if negative_prompt is not None and not neg_done and (
-                "neg" in title or "negative" in title or "反向" in title
-            ):
-                inputs[key] = negative_prompt
-                changes.append(f"{node_id}.inputs.{key} (negative_prompt)")
-                neg_done = True
-            elif positive_prompt is not None and not pos_done and (
-                "pos" in title or "positive" in title or "正向" in title
-            ):
-                inputs[key] = positive_prompt
-                changes.append(f"{node_id}.inputs.{key} (positive_prompt)")
-                pos_done = True
-
-        # Sampler seed & steps
-        if "sampler" in cls_low or "ksampler" in cls_low:
-            if seed is not None:
-                if "noise_seed" in inputs:
-                    inputs["noise_seed"] = int(seed)
-                    changes.append(f"{node_id}.inputs.noise_seed")
-                elif "seed" in inputs:
-                    inputs["seed"] = int(seed)
-                    changes.append(f"{node_id}.inputs.seed")
-            if steps is not None and "steps" in inputs:
-                inputs["steps"] = int(steps)
-                changes.append(f"{node_id}.inputs.steps")
-
-        # Resolution & frame count
-        if width is not None and "width" in inputs and isinstance(inputs["width"], (int, float)):
-            inputs["width"] = int(width)
-            changes.append(f"{node_id}.inputs.width")
-        if height is not None and "height" in inputs and isinstance(inputs["height"], (int, float)):
-            inputs["height"] = int(height)
-            changes.append(f"{node_id}.inputs.height")
-        if frames is not None:
-            for fk in ("length", "num_frames", "frames", "video_frames"):
-                if fk in inputs and isinstance(inputs[fk], (int, float)):
-                    inputs[fk] = int(frames)
-                    changes.append(f"{node_id}.inputs.{fk}")
-                    break
-
-    # Fallback if text nodes had no positive/negative titles
-    if positive_prompt is not None and not pos_done and text_candidates:
-        nid, node, key = text_candidates[0]
-        node["inputs"][key] = positive_prompt
-        changes.append(f"{nid}.inputs.{key} (positive_prompt)")
-    if negative_prompt is not None and not neg_done and len(text_candidates) >= 2:
-        nid, node, key = text_candidates[1]
-        node["inputs"][key] = negative_prompt
-        changes.append(f"{nid}.inputs.{key} (negative_prompt)")
-
-    # 2. Explicit dot-path overrides: e.g. {"6.inputs.text": "hello", "4.inputs.cfg": 7.5}
-    for path_key, val in (node_overrides or {}).items():
-        parts = [p for p in str(path_key).split(".") if p]
-        if len(parts) < 2:
-            continue
-        node_id = parts[0]
-        if node_id not in patched or not isinstance(patched[node_id], dict):
-            continue
-        cursor: Any = patched[node_id]
-        # Allow shorthand "<node_id>.<input_name>" as well as "<node_id>.inputs.<input_name>"
-        if len(parts) == 2 and parts[1] != "inputs" and isinstance(cursor.get("inputs"), dict):
-            cursor["inputs"][parts[1]] = val
-            changes.append(f"{node_id}.inputs.{parts[1]}")
-            continue
-        for seg in parts[1:-1]:
-            if not isinstance(cursor, dict):
-                cursor = None
-                break
-            cursor = cursor.setdefault(seg, {})
-        if isinstance(cursor, dict):
-            cursor[parts[-1]] = val
-            changes.append(str(path_key))
-
-    return patched, changes
+def _describe_prompt_error(resp: httpx.Response) -> str:
+    """Summarise a rejected /prompt: ComfyUI reports which node failed validation and why."""
+    try:
+        data = resp.json()
+    except ValueError:
+        return f"ComfyUI 拒绝了工作流（HTTP {resp.status_code}）：{resp.text[:300]}"
+    error = data.get("error") if isinstance(data, dict) else None
+    message = str((error or {}).get("message") or "") if isinstance(error, dict) else str(error or "")
+    details: List[str] = []
+    node_errors = data.get("node_errors") if isinstance(data, dict) else None
+    if isinstance(node_errors, dict):
+        for node_id, info in list(node_errors.items())[:6]:
+            if not isinstance(info, dict):
+                continue
+            reasons = [
+                f"{err.get('message', '')} {err.get('details', '')}".strip()
+                for err in info.get("errors") or []
+                if isinstance(err, dict)
+            ]
+            details.append(f"节点 {node_id}（{info.get('class_type', '?')}）：{'；'.join(reasons)[:240]}")
+    summary = message or f"HTTP {resp.status_code}"
+    return "ComfyUI 拒绝了工作流：" + summary + (" | " + " | ".join(details) if details else "")
 
 
 class ComfyUIService:
@@ -181,6 +99,8 @@ class ComfyUIService:
         self._http_client = http_client
         # In-memory mock job registry keyed by (runtime_id, prompt_id)
         self._mock_jobs: Dict[str, Dict[str, Any]] = {}
+        # Node definitions (/object_info) per runtime: several MB, so cached briefly.
+        self._object_info_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 
     def set_http_client(self, client: Optional[httpx.AsyncClient]) -> None:
         self._http_client = client
@@ -327,6 +247,104 @@ class ComfyUIService:
             raw_stats=stats_data,
         )
 
+    # ---------- Workflow files, node definitions and UI -> API conversion ----------
+
+    async def get_object_info(self, rt: RuntimeInstance, refresh: bool = False) -> Dict[str, Any]:
+        """Node definitions of this ComfyUI (which inputs each node type takes, in which order)."""
+        now = time.monotonic()
+        cached = self._object_info_cache.get(rt.id)
+        if cached and not refresh and now - cached[0] < _OBJECT_INFO_TTL_SECONDS:
+            return cached[1]
+        data = await self._request_json("GET", f"{self._resolve_base_url(rt)}/object_info", timeout=60.0)
+        if not isinstance(data, dict) or not data:
+            raise RuntimeError("ComfyUI /object_info returned no node definitions")
+        self._object_info_cache[rt.id] = (now, data)
+        return data
+
+    async def load_workflow_file(self, rt: RuntimeInstance, workflow_name: str) -> Dict[str, Any]:
+        """Read a workflow JSON saved in ComfyUI's ``user/default/workflows`` directory."""
+        relative = workflow_name.lstrip("/")
+        if relative.startswith("workflows/"):
+            relative = relative[len("workflows/") :]
+        # The userdata route takes the file path as ONE path segment, so slashes must be encoded.
+        encoded = quote(f"workflows/{relative}", safe="")
+        data = await self._request_json("GET", f"{self._resolve_base_url(rt)}/api/userdata/{encoded}")
+        if not isinstance(data, dict):
+            raise ValueError(f"Loaded workflow '{workflow_name}' is not a valid JSON object")
+        return data
+
+    async def find_workflow_file(self, rt: RuntimeInstance, candidates: List[str]) -> Optional[str]:
+        """First candidate file name that exists among this ComfyUI's saved workflows."""
+        data = await self._request_json(
+            "GET", f"{self._resolve_base_url(rt)}/api/userdata?dir=workflows&recurse=true"
+        )
+        available: Dict[str, str] = {}
+        for entry in data if isinstance(data, list) else []:
+            path = entry if isinstance(entry, str) else str((entry or {}).get("path") or (entry or {}).get("name") or "")
+            if path.endswith(".json"):
+                relative = path[len("workflows/") :] if path.startswith("workflows/") else path
+                available.setdefault(relative.split("/")[-1].lower(), relative)
+        for candidate in candidates:
+            hit = available.get(candidate.lower())
+            if hit:
+                return hit
+        return None
+
+    async def to_prompt_graph(
+        self, rt: RuntimeInstance, graph: Dict[str, Any]
+    ) -> Tuple[Dict[str, Any], List[str]]:
+        """Return an executable API graph; editor-format workflows are converted with /object_info."""
+        if not is_ui_workflow(graph):
+            return graph, []
+        object_info = await self.get_object_info(rt)
+        try:
+            result = convert_ui_workflow(graph, object_info)
+        except WorkflowConversionError:
+            # A node pack may have been installed since the definitions were cached: retry once fresh.
+            result = convert_ui_workflow(graph, await self.get_object_info(rt, refresh=True))
+        return result.prompt, result.warnings
+
+    async def submit_prompt(self, rt: RuntimeInstance, graph: Dict[str, Any]) -> Dict[str, Any]:
+        """POST /prompt, turning ComfyUI's validation errors into a readable message."""
+        url = f"{self._resolve_base_url(rt)}/prompt"
+        body = {"prompt": graph, "client_id": "colab-web-agent"}
+        if self._http_client is not None:
+            resp = await self._http_client.request("POST", url, json=body, timeout=60.0)
+        else:
+            async with httpx.AsyncClient(timeout=60.0) as client:
+                resp = await client.request("POST", url, json=body)
+        if resp.status_code >= 400:
+            raise RuntimeError(_describe_prompt_error(resp))
+        data = resp.json() if resp.content else {}
+        if not isinstance(data, dict) or not data.get("prompt_id"):
+            raise RuntimeError(f"ComfyUI /prompt did not return prompt_id: {data}")
+        return data
+
+    async def upload_input_file(self, rt: RuntimeInstance, filename: str, content: bytes) -> str:
+        """Upload a reference image/video into ComfyUI's input folder; returns the name loaders use."""
+        url = f"{self._resolve_base_url(rt)}/upload/image"
+        files = {"image": (filename, content, "application/octet-stream")}
+        form = {"type": "input", "overwrite": "true"}
+        if self._http_client is not None:
+            resp = await self._http_client.request("POST", url, files=files, data=form, timeout=120.0)
+        else:
+            async with httpx.AsyncClient(timeout=120.0) as client:
+                resp = await client.request("POST", url, files=files, data=form)
+        resp.raise_for_status()
+        data = resp.json() if resp.content else {}
+        name = str(data.get("name") or filename)
+        subfolder = str(data.get("subfolder") or "")
+        return f"{subfolder}/{name}" if subfolder else name
+
+    async def download(self, url: str) -> bytes:
+        if self._http_client is not None:
+            resp = await self._http_client.request("GET", url, timeout=120.0)
+        else:
+            async with httpx.AsyncClient(timeout=120.0, follow_redirects=True) as client:
+                resp = await client.request("GET", url)
+        resp.raise_for_status()
+        return resp.content
+
     async def queue_workflow(
         self,
         db: AsyncSession,
@@ -388,24 +406,18 @@ class ComfyUIService:
                 status="queued",
             )
 
-        base = self._resolve_base_url(rt)
         if graph is None:
             if not workflow_name:
                 raise ValueError("Must provide either workflow_json or workflow_name")
-            encoded = workflow_name.lstrip("/")
-            if not encoded.startswith("workflows/"):
-                encoded = f"workflows/{encoded}"
-            wf_data = await self._request_json(
-                "GET", f"{base}/api/userdata/{encoded}"
-            )
-            if not isinstance(wf_data, dict):
-                raise ValueError(f"Loaded workflow '{workflow_name}' is not a valid JSON object")
-            if "nodes" in wf_data and isinstance(wf_data["nodes"], list):
-                raise ValueError(
-                    "Workflow is in ComfyUI LiteGraph UI format ('nodes' array). "
-                    "Please pass API-format prompt JSON via workflow_json or export API format."
-                )
-            graph = wf_data
+            graph = await self.load_workflow_file(rt, workflow_name)
+
+        # Workflows saved from the editor are converted to the executable API format on the fly.
+        try:
+            graph, conversion_notes = await self.to_prompt_graph(rt, graph)
+        except WorkflowConversionError as exc:
+            raise ValueError(str(exc)) from exc
+        for note in conversion_notes:
+            orchestrator.append_log(rt.id, f"[comfyui] {note}")
 
         patched, changes = patch_comfyui_workflow(
             graph,
@@ -419,14 +431,8 @@ class ComfyUIService:
             node_overrides=req.node_overrides,
         )
 
-        resp_data = await self._request_json(
-            "POST",
-            f"{base}/prompt",
-            json_body={"prompt": patched, "client_id": "colab-web-agent"},
-        )
+        resp_data = await self.submit_prompt(rt, patched)
         prompt_id = str(resp_data.get("prompt_id") or "")
-        if not prompt_id:
-            raise RuntimeError(f"ComfyUI /prompt did not return prompt_id: {resp_data}")
 
         orchestrator.append_log(
             rt.id,

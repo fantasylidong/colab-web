@@ -111,7 +111,10 @@ class NotebookInfo(BaseModel):
     title: str
     description: str
     path: str
-    service_type: str  # comfyui | vllm | llamacpp | generic
+    service_type: str  # comfyui | vllm | llamacpp | ollama | speaches | infinity | xinference | generic
+    # What the deployed server can do, e.g. chat / vision / embeddings / rerank / tts / stt / image / video.
+    # Drives UI badges and tells API clients which /gateway/v1 routes are meaningful for a bound key.
+    capabilities: List[str] = Field(default_factory=list)
     default_gpu: str
     default_port: int
     health_path: str
@@ -298,6 +301,40 @@ class ConversationChatRequest(BaseModel):
     message: str = Field(min_length=1)
     temperature: float = Field(default=0.7, ge=0.0, le=2.0)
     max_tokens: int = Field(default=2048, ge=1, le=65536)
+
+
+class ConversationSpeechRequest(BaseModel):
+    """Text to synthesize through the TTS server bound to a conversation."""
+
+    input: str = Field(min_length=1, max_length=20000)
+    model: str = ""  # blank = the server's default speech model
+    voice: str = ""
+    response_format: str = Field(default="mp3", pattern="^(mp3|wav|flac|pcm|opus|aac)$")
+    speed: float = Field(default=1.0, ge=0.25, le=4.0)
+
+
+class SpeechVoiceOption(BaseModel):
+    name: str
+    language: str = ""
+    gender: str = ""
+
+
+class SpeechModelOption(BaseModel):
+    id: str
+    voices: List[SpeechVoiceOption] = Field(default_factory=list)
+
+
+class ConversationSpeechOptionsResponse(BaseModel):
+    conversation_id: str
+    service_type: str
+    supports_tts: bool
+    runtime_running: bool
+    # "upstream" = read from the running server; "defaults" = what the notebook ships with
+    source: str = "defaults"
+    models: List[SpeechModelOption] = Field(default_factory=list)
+    default_model: str = ""
+    default_voice: str = ""
+    formats: List[str] = Field(default_factory=list)
 
 
 class ConversationChatResponse(BaseModel):
@@ -628,6 +665,12 @@ class StudioWorkflowCreateRequest(BaseModel):
     tags: List[str] = Field(default_factory=list)
 
 
+class StudioWorkflowGraphUpdateRequest(BaseModel):
+    """Replace a workflow's node graph: ComfyUI API format, or the editor's saved JSON."""
+
+    workflow_json: Dict[str, Any]
+
+
 class StudioWorkflowResponse(BaseModel):
     id: str
     slug: str
@@ -640,6 +683,13 @@ class StudioWorkflowResponse(BaseModel):
     lora_slots: List[StudioLoraSlot] = Field(default_factory=list)
     tags: List[str] = Field(default_factory=list)
     is_builtin: bool = False
+    # Where the runnable node graph comes from on a real ComfyUI:
+    #   api            - an executable API-format graph is stored with the workflow
+    #   editor         - an editor-format workflow is stored and converted at dispatch time
+    #   comfy_template - the engine's workflow file saved on the ComfyUI machine (see comfy_templates)
+    #   none           - nothing runnable yet: a workflow JSON must be imported
+    graph_source: str = "none"
+    comfy_templates: List[str] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
 

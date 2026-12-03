@@ -27,6 +27,8 @@ import type {
   ConversationCreateRequest,
   ConversationMessageResponse,
   ConversationResponse,
+  ConversationSpeechOptionsResponse,
+  ConversationSpeechRequest,
   ConversationUpdateRequest,
   DriveAuthCodeRequest,
   EnvSnippetRequest,
@@ -150,8 +152,8 @@ interface RequestOptions extends RequestInit {
   suppressUnauthorizedEvent?: boolean;
 }
 
-async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
-  const { skipAuth = false, suppressUnauthorizedEvent = false, headers, body, ...rest } = options;
+async function send(path: string, options: RequestOptions): Promise<Response> {
+  const { skipAuth = false, suppressUnauthorizedEvent: _suppress, headers, body, ...rest } = options;
   const reqHeaders = new Headers(headers);
 
   if (!skipAuth) {
@@ -166,36 +168,51 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
     reqHeaders.set('Content-Type', 'application/json');
   }
 
-  const response = await fetch(path, {
-    ...rest,
-    headers: reqHeaders,
-    body,
-  });
+  return fetch(path, { ...rest, headers: reqHeaders, body });
+}
 
-  const text = await response.text();
-  let parsed: unknown = undefined;
-  if (text) {
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      parsed = text;
-    }
+function parseBody(text: string): unknown {
+  if (!text) return undefined;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
   }
+}
 
+function toApiError(response: Response, parsed: unknown, suppressUnauthorizedEvent: boolean): ApiError {
+  if (response.status === 401 && !suppressUnauthorizedEvent) {
+    notifyUnauthorized();
+  }
+  const message = extractErrorMessage(
+    parsed,
+    typeof parsed === 'string' && parsed.trim()
+      ? parsed.slice(0, 200)
+      : `请求失败 (HTTP ${response.status})`
+  );
+  return new ApiError(message, response.status, parsed);
+}
+
+async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  const response = await send(path, options);
+  const parsed = parseBody(await response.text());
   if (!response.ok) {
-    if (response.status === 401 && !suppressUnauthorizedEvent) {
-      notifyUnauthorized();
-    }
-    const message = extractErrorMessage(
-      parsed,
-      typeof parsed === 'string' && parsed.trim()
-        ? parsed.slice(0, 200)
-        : `请求失败 (HTTP ${response.status})`
-    );
-    throw new ApiError(message, response.status, parsed);
+    throw toApiError(response, parsed, options.suppressUnauthorizedEvent ?? false);
   }
-
   return parsed as T;
+}
+
+/** Like `request`, for endpoints that answer with a file (audio, images...) instead of JSON. */
+async function requestBlob(
+  path: string,
+  options: RequestOptions = {}
+): Promise<{ blob: Blob; headers: Headers }> {
+  const response = await send(path, options);
+  if (!response.ok) {
+    const parsed = parseBody(await response.text());
+    throw toApiError(response, parsed, options.suppressUnauthorizedEvent ?? false);
+  }
+  return { blob: await response.blob(), headers: response.headers };
 }
 
 export function buildLogsWebSocketUrl(runtimeId: string): string {
@@ -351,6 +368,15 @@ export const api = {
     ),
   sendConversationChat: (id: string, data: ConversationChatRequest) =>
     request<ConversationChatResponse>(`/api/conversations/${encodeURIComponent(id)}/chat`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  getConversationSpeechOptions: (id: string) =>
+    request<ConversationSpeechOptionsResponse>(
+      `/api/conversations/${encodeURIComponent(id)}/speech/options`
+    ),
+  synthesizeConversationSpeech: (id: string, data: ConversationSpeechRequest) =>
+    requestBlob(`/api/conversations/${encodeURIComponent(id)}/speech`, {
       method: 'POST',
       body: JSON.stringify(data),
     }),
@@ -513,6 +539,11 @@ export const api = {
     request<StudioWorkflowResponse>('/api/studio/workflows', {
       method: 'POST',
       body: JSON.stringify(data),
+    }),
+  replaceStudioWorkflowGraph: (id: string, workflowJson: Record<string, unknown>) =>
+    request<StudioWorkflowResponse>(`/api/studio/workflows/${encodeURIComponent(id)}/graph`, {
+      method: 'PUT',
+      body: JSON.stringify({ workflow_json: workflowJson }),
     }),
   deleteStudioWorkflow: (id: string) =>
     request<unknown>(`/api/studio/workflows/${encodeURIComponent(id)}`, { method: 'DELETE' }),

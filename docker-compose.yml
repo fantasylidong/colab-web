@@ -13,9 +13,9 @@ services:
       - ./data:/app/data
       - ./notebooks:/app/notebooks
       - ./templates:/app/templates
-      # 可选：挂载上级目录中的现成 .ipynb 笔记本（例如 ComfyUI / vLLM / LlamaCPP），
+      # 可选：挂载存放 ComfyUI / vLLM / LlamaCPP 等 .ipynb 笔记本的目录（只扫描该目录本身，不递归），
       # 取消注释后请在 .env 中配置 EXTRA_NOTEBOOKS_DIRS=/app/extra-notebooks
-      # - ../:/app/extra-notebooks:ro
+      # - ../my-colab:/app/extra-notebooks:ro
     shm_size: "256m"
     restart: unless-stopped
 

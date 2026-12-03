@@ -95,6 +95,8 @@ class RuntimeOrchestrator:
         self._queue_cancel_events: Dict[str, asyncio.Event] = {}
         self._account_launch_locks: Dict[str, asyncio.Lock] = {}
         self._port_forward_procs: Dict[str, asyncio.subprocess.Process] = {}
+        # Named-tunnel tokens are kept in memory only (never persisted) so actions can restart the tunnel.
+        self._cf_tunnel_tokens: Dict[str, str] = {}
         self._status_events: Dict[str, asyncio.Event] = {}
         self._watchdog_task: Optional[asyncio.Task[Any]] = None
 
@@ -308,6 +310,21 @@ class RuntimeOrchestrator:
             candidate = f"{candidate[:64]}-{secrets.token_hex(3)}"
 
         service_api_key = f"sk-cw-{secrets.token_urlsafe(24)}"
+        # Managed-parameter convention: a notebook exposing `API_KEY` / `PORT` #@param fields is the
+        # source of truth for the upstream credentials & port, so the gateway must follow explicit overrides.
+        nb_param_names = {p.name for p in nb_info.params}
+        if "API_KEY" in nb_param_names:
+            user_api_key = str(merged_params.get("API_KEY") or "").strip()
+            if user_api_key:
+                service_api_key = user_api_key
+        remote_port = nb_info.default_port
+        if "PORT" in nb_param_names and merged_params.get("PORT") not in (None, ""):
+            try:
+                port_override = int(merged_params["PORT"])
+                if 1 <= port_override <= 65535:
+                    remote_port = port_override
+            except (TypeError, ValueError):
+                pass
         cu_rate = notebook_engine.estimate_cu_rate(gpu_type)
         initial_cf_mode = req.cf_mode if req.cf_mode else "none"
         gpu_strategy = "fallback" if req.gpu_strategy == "fallback" else "strict"
@@ -341,7 +358,7 @@ class RuntimeOrchestrator:
                 min_vram_gb=req.min_vram_gb,
                 status="queuing_gpu" if req.auto_retry_on_busy else "provisioning",
                 service_type=nb_info.service_type,
-                remote_port=nb_info.default_port,
+                remote_port=remote_port,
                 cf_mode=initial_cf_mode,
                 service_api_key=service_api_key,
                 params_json=json.dumps(merged_params, ensure_ascii=False),
@@ -664,14 +681,29 @@ class RuntimeOrchestrator:
             env_inject["COLAB_WEB_SESSION"] = session_name
             env_inject["COLAB_WEB_PORT"] = str(remote_port)
             if cf_tunnel_token:
+                self._cf_tunnel_tokens[runtime_id] = cf_tunnel_token
                 env_inject["CLOUDFLARED_TUNNEL_TOKEN"] = cf_tunnel_token
+                # Alias read by notebooks that start their own named tunnel (e.g. vLLM station). The
+                # provisioned tunnel wins over a vault secret of the same name: hostname and token
+                # must belong to the same tunnel.
+                env_inject["CF_TUNNEL_TOKEN"] = cf_tunnel_token
+            if cf_hostname:
+                env_inject["COLAB_WEB_PUBLIC_HOSTNAME"] = cf_hostname
+
+            effective_params = self._apply_managed_params(
+                notebook_id=notebook_id,
+                params=merged_params,
+                service_api_key=service_api_key,
+                cf_hostname=cf_hostname if cf_tunnel_token else "",
+                has_own_tunnel_token=bool(str(env_inject.get("CF_TUNNEL_TOKEN") or "").strip()),
+            )
 
             tmp_dir = get_settings().data_dir / "tmp"
             tmp_dir.mkdir(parents=True, exist_ok=True)
             patched_path = tmp_dir / f"patched_{runtime_id}.ipynb"
             notebook_engine.build_patched_notebook(
                 notebook_id=notebook_id,
-                params=merged_params,
+                params=effective_params,
                 env_inject=env_inject,
                 output_path=patched_path,
                 selected_cells=None,
@@ -769,6 +801,41 @@ class RuntimeOrchestrator:
                 self._tasks.pop(runtime_id, None)
             self._drive_futures.pop(runtime_id, None)
 
+    @staticmethod
+    def _apply_managed_params(
+        notebook_id: str,
+        params: Dict[str, Any],
+        service_api_key: str,
+        cf_hostname: str = "",
+        has_own_tunnel_token: bool = False,
+    ) -> Dict[str, Any]:
+        """Fill well-known #@param fields the control plane owns, without touching stored user params.
+
+        The WebUI submits every form field (defaults included), so "the user set it" cannot be told
+        apart from "the notebook's default" by presence alone; these fields are decided here.
+
+        - ``API_KEY``: unless the user pinned a non-empty one, the notebook must protect its service
+          with the same key the gateway forwards (otherwise every proxied request gets a 401 upstream).
+        - ``CLOUDFLARE_HOSTNAME``: notebooks that start their own named tunnel ask for the tunnel token
+          via ``getpass`` when a hostname is set. It follows the ingress provisioned for this runtime;
+          without one it is blanked unless a ``CF_TUNNEL_TOKEN`` secret is available to answer for it,
+          so an unattended launch never stalls on a prompt.
+        """
+        effective = dict(params or {})
+        try:
+            nb_info = notebook_engine.get_notebook(notebook_id)
+        except KeyError:
+            return effective
+        names = {p.name for p in nb_info.params}
+        if "API_KEY" in names and not str(effective.get("API_KEY") or "").strip():
+            effective["API_KEY"] = service_api_key
+        if "CLOUDFLARE_HOSTNAME" in names:
+            if cf_hostname:
+                effective["CLOUDFLARE_HOSTNAME"] = cf_hostname
+            elif not has_own_tunnel_token:
+                effective["CLOUDFLARE_HOSTNAME"] = ""
+        return effective
+
     # ---------- Interactive Drive Auth ----------
 
     async def submit_drive_code(
@@ -831,6 +898,7 @@ class RuntimeOrchestrator:
             await asyncio.gather(task, return_exceptions=True)
 
         # Terminate SSH port-forward process if active
+        self._cf_tunnel_tokens.pop(runtime_id, None)
         proc = self._port_forward_procs.pop(runtime_id, None)
         if proc is not None:
             await self._terminate_process(proc)
@@ -1075,8 +1143,22 @@ class RuntimeOrchestrator:
         )
         if action_name:
             env_inject["COLAB_WEB_ACTION"] = action_name
+        # Re-running a launch cell (e.g. hot model switch) must keep the same service key and tunnel.
+        cached_cf_token = self._cf_tunnel_tokens.get(runtime.id, "")
+        if cached_cf_token:
+            env_inject["CLOUDFLARED_TUNNEL_TOKEN"] = cached_cf_token
+            env_inject["CF_TUNNEL_TOKEN"] = cached_cf_token
+        if runtime.cf_hostname:
+            env_inject["COLAB_WEB_PUBLIC_HOSTNAME"] = runtime.cf_hostname
         if env_secrets:
             env_inject.update({str(k): str(v) for k, v in env_secrets.items()})
+        merged_params = self._apply_managed_params(
+            notebook_id=nb_info.id,
+            params=merged_params,
+            service_api_key=runtime.service_api_key,
+            cf_hostname=runtime.cf_hostname if cached_cf_token else "",
+            has_own_tunnel_token=bool(str(env_inject.get("CF_TUNNEL_TOKEN") or "").strip()),
+        )
 
         tmp_dir = get_settings().data_dir / "tmp" / f"exec-{runtime.id}-{secrets.token_hex(4)}"
         tmp_dir.mkdir(parents=True, exist_ok=True)

@@ -75,6 +75,10 @@ class Settings(BaseSettings):
     default_idle_timeout_minutes: int = 25
     watchdog_interval_seconds: int = 30
     runtime_boot_timeout_seconds: int = 900
+    # Max seconds the gateway waits on a Colab upstream (long generations, big audio/video jobs).
+    gateway_upstream_timeout_seconds: int = 600
+    # Max seconds /gateway/v1/images/generations blocks waiting for a ComfyUI job before returning.
+    gateway_image_wait_seconds: int = 300
 
     # Optional initial Cloudflare defaults (can also be configured in WebUI)
     cf_api_token: str = ""

@@ -23,6 +23,7 @@ import { DashboardPage } from './pages/DashboardPage';
 import { NotebooksPage } from './pages/NotebooksPage';
 import { RuntimesPage } from './pages/RuntimesPage';
 import { SettingsVaultPage } from './pages/SettingsVaultPage';
+import { SpeechPage } from './pages/SpeechPage';
 import { StudioPage } from './pages/StudioPage';
 
 export const App: React.FC = () => {
@@ -206,6 +207,10 @@ export const App: React.FC = () => {
         )}
 
         {activeTab === 'studio' && <StudioPage accounts={accounts} runtimes={runtimes} />}
+
+        {activeTab === 'speech' && (
+          <SpeechPage conversations={conversations} notebooks={notebooks} onNavigate={setActiveTab} />
+        )}
 
         {activeTab === 'conversations' && (
           <ConversationsPage

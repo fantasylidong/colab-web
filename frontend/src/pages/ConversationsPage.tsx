@@ -32,6 +32,7 @@ import type {
   VirtualApiKeyResponse,
 } from '../types/api';
 import { CopyButton } from '../components/CopyButton';
+import { MultimodalApiPanel } from '../components/MultimodalApiPanel';
 import { LogViewer } from '../components/LogViewer';
 import { Modal } from '../components/Modal';
 import { StatusBadge } from '../components/StatusBadge';
@@ -442,6 +443,12 @@ claude`;
   );
 
   const isConvRunning = selectedConv ? isRuntimeActive(selectedConv.runtime_status) : false;
+
+  // Capabilities of the notebook this conversation is bound to decide which client guides apply.
+  const boundCapabilities =
+    notebooks.find((n) => n.id === selectedConv?.notebook_id)?.capabilities ?? [];
+  // Unknown / custom notebooks declare nothing: keep showing the chat guides for them.
+  const showChatGuides = boundCapabilities.length === 0 || boundCapabilities.includes('chat');
 
   return (
     <div className="mx-auto flex h-[calc(100vh-7.5rem)] max-w-7xl flex-col gap-4 lg:flex-row">
@@ -986,7 +993,15 @@ claude`;
                   )}
                 </div>
 
+                <MultimodalApiPanel
+                  origin={origin}
+                  apiKey={sampleKey}
+                  modelName={modelName}
+                  capabilities={boundCapabilities}
+                />
+
                 {/* Ready-to-copy client snippets */}
+                {showChatGuides && (
                 <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
                   {/* VS Code Cline / Roo Code */}
                   <div className="rounded-xl border border-hairline bg-panel/70 p-4">
@@ -1048,6 +1063,7 @@ claude`;
                     </pre>
                   </div>
                 </div>
+                )}
               </div>
             )}
 

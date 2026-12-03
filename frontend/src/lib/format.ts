@@ -46,11 +46,52 @@ export const SERVICE_TYPE_META: Record<string, { label: string; className: strin
     label: 'LlamaCPP',
     className: 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300',
   },
+  ollama: {
+    label: 'Ollama',
+    className: 'border-sky-500/35 bg-sky-500/10 text-sky-300',
+  },
+  speaches: {
+    label: 'Speaches',
+    className: 'border-amber-500/35 bg-amber-500/10 text-amber-300',
+  },
+  infinity: {
+    label: 'Infinity',
+    className: 'border-violet-500/35 bg-violet-500/10 text-violet-300',
+  },
+  xinference: {
+    label: 'Xinference',
+    className: 'border-rose-500/35 bg-rose-500/10 text-rose-300',
+  },
   generic: {
     label: 'Generic',
     className: 'border-slate-600/60 bg-slate-800/80 text-slate-300',
   },
 };
+
+/** Display names for notebook capabilities, in the order they should be listed. */
+export const CAPABILITY_LABELS: Record<string, string> = {
+  chat: '对话',
+  vision: '看图',
+  tools: '工具调用',
+  completions: '补全',
+  anthropic: 'Anthropic',
+  responses: 'Responses',
+  embeddings: '向量',
+  rerank: '重排',
+  stt: '语音转文字',
+  tts: '文字转语音',
+  image: '生图',
+  video: '视频',
+};
+
+export function sortCapabilities(capabilities: string[] | undefined): string[] {
+  const order = Object.keys(CAPABILITY_LABELS);
+  return [...(capabilities ?? [])].sort((a, b) => {
+    const ia = order.indexOf(a);
+    const ib = order.indexOf(b);
+    return (ia === -1 ? order.length : ia) - (ib === -1 ? order.length : ib);
+  });
+}
 
 export const ACTIVE_RUNTIME_STATUSES = new Set([
   'running',

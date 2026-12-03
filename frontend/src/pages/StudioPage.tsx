@@ -140,6 +140,9 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
   const [wfCategory, setWfCategory] = useState('custom');
   const [wfFamily, setWfFamily] = useState('generic');
   const [wfJsonText, setWfJsonText] = useState('{}');
+  // Replacing the node graph of an existing workflow (built-in presets included)
+  const [graphTarget, setGraphTarget] = useState<StudioWorkflowResponse | null>(null);
+  const [graphJsonText, setGraphJsonText] = useState('');
 
   // Gallery filters & multi-select
   const [galleryProjectFilter, setGalleryProjectFilter] = useState<string>('');
@@ -371,6 +374,27 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
       await loadAll();
     } catch (err) {
       toast.error('导入工作流失败', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleReplaceGraph = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!graphTarget) return;
+    let parsedJson: Record<string, unknown> = {};
+    try {
+      parsedJson = JSON.parse(graphJsonText) as Record<string, unknown>;
+    } catch {
+      toast.error('工作流 JSON 格式不合法');
+      return;
+    }
+    try {
+      await api.replaceStudioWorkflowGraph(graphTarget.id, parsedJson);
+      toast.success(`已更新「${graphTarget.name}」的节点图`);
+      setGraphTarget(null);
+      setGraphJsonText('');
+      await loadAll();
+    } catch (err) {
+      toast.error('更新节点图失败', err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -1341,6 +1365,19 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
                   </div>
                   <code className="block font-mono text-[11px] text-slate-500">{wf.slug}</code>
                   <p className="text-[11px] text-slate-400">{wf.description}</p>
+                  <p className="text-[11px] text-slate-500">
+                    {wf.graph_source === 'api' && '节点图：已内置可执行的 API 格式工作流'}
+                    {wf.graph_source === 'editor' && '节点图：已导入编辑器格式工作流，提交时自动转换'}
+                    {wf.graph_source === 'comfy_template' && (
+                      <>
+                        节点图：运行时读取 ComfyUI 上的{' '}
+                        <code className="font-mono text-slate-400">{wf.comfy_templates?.[0]}</code>
+                      </>
+                    )}
+                    {wf.graph_source === 'none' && (
+                      <span className="text-amber-300/90">节点图：尚未导入，接真实 ComfyUI 前需先导入工作流 JSON</span>
+                    )}
+                  </p>
                   <div className="flex flex-wrap gap-1 pt-1">
                     {wf.tags.map((t) => (
                       <span
@@ -1362,6 +1399,16 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
                     className="btn-cyan px-3 py-1 text-xs"
                   >
                     在创作台使用 →
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setGraphTarget(wf);
+                      setGraphJsonText('');
+                    }}
+                    className="btn-secondary px-2.5 py-1 text-xs"
+                  >
+                    导入节点图
                   </button>
                   {!wf.is_builtin && (
                     <button
@@ -1470,6 +1517,40 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
       </Modal>
 
       <Modal
+        open={graphTarget !== null}
+        onClose={() => setGraphTarget(null)}
+        title={`导入节点图 · ${graphTarget?.name ?? ''}`}
+        size="md"
+      >
+        <form onSubmit={(e) => void handleReplaceGraph(e)} className="space-y-3">
+          <p className="text-[11px] leading-relaxed text-slate-400">
+            粘贴 ComfyUI 编辑器「保存」的工作流 JSON，或「导出 (API)」得到的 JSON，两种都可以；
+            编辑器格式会在提交任务时按那台 ComfyUI 的节点定义自动转换。提示词、种子、尺寸和帧数会在提交时自动填入。
+          </p>
+          <div>
+            <label className="field-label" htmlFor="graph-json">
+              工作流 JSON
+            </label>
+            <textarea
+              id="graph-json"
+              rows={10}
+              value={graphJsonText}
+              onChange={(e) => setGraphJsonText(e.target.value)}
+              className="console-input font-mono text-[11px]"
+            />
+          </div>
+          <div className="flex justify-end gap-2 pt-2">
+            <button type="button" onClick={() => setGraphTarget(null)} className="btn-secondary">
+              取消
+            </button>
+            <button type="submit" className="btn-primary">
+              保存节点图
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      <Modal
         open={importWfOpen}
         onClose={() => setImportWfOpen(false)}
         title="导入自定义 ComfyUI 工作流 JSON"
@@ -1528,7 +1609,9 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
             </div>
           </div>
           <div>
-            <label className="field-label">ComfyUI API Format JSON</label>
+            <label className="field-label">
+              ComfyUI 工作流 JSON（编辑器「保存」的文件或「导出 (API)」的文件均可）
+            </label>
             <textarea
               rows={6}
               value={wfJsonText}

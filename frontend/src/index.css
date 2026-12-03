@@ -82,3 +82,69 @@
     linear-gradient(to bottom, rgba(31, 41, 55, 0.35) 1px, transparent 1px);
   background-size: 32px 32px;
 }
+
+/* ---------- Speech page ---------- */
+
+/* Mark a field as invalid only after the user has interacted with it (never on first paint). */
+.speech-form :is(textarea, input, select):user-invalid {
+  border-color: rgb(244 63 94 / 0.7);
+}
+
+/* Range slider in the console's accent colour. */
+.speech-range {
+  accent-color: #22d3ee;
+}
+
+/* Browsers without accent-color: draw the track and thumb by hand so the slider still matches. */
+@supports not (accent-color: #22d3ee) {
+  .speech-range {
+    -webkit-appearance: none;
+    appearance: none;
+    height: 1.25rem;
+    background: transparent;
+  }
+
+  .speech-range::-webkit-slider-runnable-track {
+    height: 6px;
+    border-radius: 9999px;
+    /* --progress is kept in sync with the value from the component */
+    background: linear-gradient(to right, #22d3ee var(--progress, 0%), #1f2937 var(--progress, 0%));
+  }
+
+  .speech-range::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 16px;
+    height: 16px;
+    margin-top: -5px;
+    border-radius: 9999px;
+    background: #22d3ee;
+    cursor: pointer;
+  }
+
+  .speech-range::-moz-range-track {
+    height: 6px;
+    border-radius: 9999px;
+    background: #1f2937;
+  }
+
+  .speech-range::-moz-range-progress {
+    height: 6px;
+    border-radius: 9999px;
+    background: #22d3ee;
+  }
+
+  .speech-range::-moz-range-thumb {
+    width: 16px;
+    height: 16px;
+    border: 0;
+    border-radius: 9999px;
+    background: #22d3ee;
+    cursor: pointer;
+  }
+
+  .speech-range:focus-visible {
+    outline: 2px solid #22d3ee;
+    outline-offset: 4px;
+  }
+}

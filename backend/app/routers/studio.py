@@ -33,8 +33,10 @@ from ..schemas import (
     StudioTaskCreateRequest,
     StudioTaskResponse,
     StudioWorkflowCreateRequest,
+    StudioWorkflowGraphUpdateRequest,
     StudioWorkflowResponse,
 )
+from ..services.comfy_graph import graph_is_executable, is_ui_workflow
 from ..services.studio_service import parse_mixed_prompts, studio_service
 
 router = APIRouter(prefix="/api/studio", tags=["studio"])
@@ -182,6 +184,34 @@ async def create_or_import_studio_workflow(
     return studio_service.to_workflow_response(wf)
 
 
+@router.put("/workflows/{workflow_id}/graph", response_model=StudioWorkflowResponse)
+async def replace_studio_workflow_graph(
+    workflow_id: str,
+    req: StudioWorkflowGraphUpdateRequest,
+    _admin: AdminUser = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> StudioWorkflowResponse:
+    """Give a workflow (built-in presets included) a runnable node graph.
+
+    Accepts ComfyUI's API format or the JSON the editor saves; the latter is converted when a task
+    is dispatched. Sending an empty object removes the graph again, so a built-in preset goes back
+    to using the workflow file found on the ComfyUI machine.
+    """
+    wf = await db.get(StudioWorkflow, workflow_id)
+    if wf is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workflow not found")
+    graph = req.workflow_json
+    if graph and not (is_ui_workflow(graph) or graph_is_executable(graph)):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="不是可执行的 ComfyUI 工作流：需要编辑器保存的 JSON（含 nodes 数组）或节点间有连线的 API 格式 JSON",
+        )
+    wf.workflow_json = json.dumps(graph, ensure_ascii=False)
+    await db.commit()
+    await db.refresh(wf)
+    return studio_service.to_workflow_response(wf)
+
+
 @router.delete("/workflows/{workflow_id}")
 async def delete_studio_workflow(
     workflow_id: str,
@@ -225,8 +255,10 @@ async def list_studio_tasks(
         stmt = stmt.where(StudioTask.status == task_status)
     if project_id:
         stmt = stmt.where(StudioTask.project_id == project_id)
-    tasks = (await db.execute(stmt)).scalars().all()
-    return [await studio_service.to_task_response(db, t) for t in tasks]
+    tasks = list((await db.execute(stmt)).scalars().all())
+    # Opportunistically collect finished ComfyUI jobs so long-running tasks do not stay "running" forever.
+    refreshed = [await studio_service.refresh_task(db, t) for t in tasks]
+    return [await studio_service.to_task_response(db, t) for t in refreshed]
 
 
 @router.post("/tasks", response_model=StudioTaskResponse, status_code=status.HTTP_201_CREATED)

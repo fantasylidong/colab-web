@@ -3,6 +3,7 @@
 export type NavTab =
   | 'dashboard'
   | 'studio'
+  | 'speech'
   | 'conversations'
   | 'accounts'
   | 'notebooks'
@@ -125,7 +126,32 @@ export interface NotebookParamField {
   description: string;
 }
 
-export type ServiceType = 'comfyui' | 'vllm' | 'llamacpp' | 'generic' | string;
+export type ServiceType =
+  | 'comfyui'
+  | 'vllm'
+  | 'llamacpp'
+  | 'ollama'
+  | 'speaches'
+  | 'infinity'
+  | 'xinference'
+  | 'generic'
+  | string;
+
+/** What a deployed server can do; drives badges and which gateway routes are worth showing. */
+export type Capability =
+  | 'chat'
+  | 'completions'
+  | 'anthropic'
+  | 'responses'
+  | 'vision'
+  | 'tools'
+  | 'embeddings'
+  | 'rerank'
+  | 'tts'
+  | 'stt'
+  | 'image'
+  | 'video'
+  | string;
 
 export interface NotebookActionInfo {
   name: string;
@@ -143,6 +169,7 @@ export interface NotebookInfo {
   description: string;
   path: string;
   service_type: ServiceType;
+  capabilities?: Capability[];
   default_gpu: string;
   default_port: number;
   health_path: string;
@@ -321,6 +348,37 @@ export interface ConversationResponse {
   auto_wake: boolean;
   created_at: string;
   updated_at: string;
+}
+
+export interface ConversationSpeechRequest {
+  input: string;
+  model?: string;
+  voice?: string;
+  response_format?: string;
+  speed?: number;
+}
+
+export interface SpeechVoiceOption {
+  name: string;
+  language: string;
+  gender: string;
+}
+
+export interface SpeechModelOption {
+  id: string;
+  voices: SpeechVoiceOption[];
+}
+
+export interface ConversationSpeechOptionsResponse {
+  conversation_id: string;
+  service_type: string;
+  supports_tts: boolean;
+  runtime_running: boolean;
+  source: 'upstream' | 'defaults' | string;
+  models: SpeechModelOption[];
+  default_model: string;
+  default_voice: string;
+  formats: string[];
 }
 
 export interface ConversationChatRequest {
@@ -660,6 +718,9 @@ export interface StudioWorkflowResponse {
   lora_slots: StudioLoraSlot[];
   tags: string[];
   is_builtin: boolean;
+  /** Where the runnable node graph comes from on a real ComfyUI. */
+  graph_source?: 'api' | 'editor' | 'comfy_template' | 'none';
+  comfy_templates?: string[];
   created_at: string;
   updated_at: string;
 }

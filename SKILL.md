@@ -1,6 +1,6 @@
 ---
 name: colab-web-control
-description: Control multi-account Google Colab GPU notebooks (ComfyUI PRO 6000, vLLM H100, llama.cpp GGUF), run semantic notebook actions or ad-hoc remote Python, manage Google Drive OAuth handoffs, and submit/poll ComfyUI video workflows via Colab Web's built-in MCP Server or REST API.
+description: Control multi-account Google Colab GPU notebooks (ComfyUI PRO 6000, vLLM H100, llama.cpp GGUF, Ollama, Speaches speech, Infinity embeddings/rerank, Xinference, or any GitHub app via the Universal launcher), run semantic notebook actions or ad-hoc remote Python, manage Google Drive OAuth handoffs, and submit/poll ComfyUI video workflows via Colab Web's built-in MCP Server or REST API.
 ---
 
 # Colab Web AI Agent Control Skill
@@ -21,7 +21,7 @@ Obtain an **Agent Control Key** (`cwa_...`) from the Colab Web UI (`密钥与配
 
 1. **Inspect Accounts & Notebooks**:
    * Call `colab_list_accounts` to choose an account with available CU budget and low active usage.
-   * Call `colab_list_notebooks` to see available `.ipynb` templates, default GPU (`G4` / `H100`), Drive requirements, and semantic `actions`.
+   * Call `colab_list_notebooks` to see available `.ipynb` templates, their `capabilities` (`chat` / `vision` / `embeddings` / `rerank` / `stt` / `tts` / `image` / `video`), default GPU, Drive requirements, and semantic `actions`. Pick the notebook by capability: speech -> `Speaches_Audio_Station`, embeddings/rerank -> `Infinity_Embedding_Rerank_Station`, many models or modalities at once -> `Ollama_Multimodal_Station` / `Xinference_AllInOne_Station`, anything else with an HTTP API -> `Universal_App_Launcher` (params `GIT_REPO_URL`, `SETUP_COMMANDS`, `START_COMMAND`, `PORT`).
    * Call `colab_get_notebook_schema(notebook_id, param_filter=...)` to inspect exact `#@param` names and choices before overriding them.
 2. **Launch GPU Machine**:
    * Call `colab_launch_notebook(account="<name_or_id>", notebook_id="...", gpu_type="G4"|"H100", params={...}, subdomain="...", wait_seconds=15)`.
@@ -35,6 +35,12 @@ Obtain an **Agent Control Key** (`cwa_...`) from the Colab Web UI (`密钥与配
      * ComfyUI: `download_custom_lora`, `save_plugin_snapshot`, `inspect_drive_storage`, `cleanup_local_cache`, `restart_comfyui`
      * vLLM: `switch_model`, `benchmark_speed`, `launch_gradio_ui`, `inspect_status`, `stop_vllm_service`
      * LlamaCPP: `switch_model`, `benchmark_speed`, `inspect_status`, `stop_llama_server`
+     * Ollama: `pull_models`, `benchmark_speed`, `inspect_status`, `view_logs`, `restart_service`, `stop_service`
+     * Speaches: `download_models`, `roundtrip_test`, `inspect_status`, `view_logs`, `restart_service`, `stop_service`
+     * Infinity: `switch_models`, `api_selftest`, `inspect_status`, `view_logs`, `stop_service`
+     * Xinference: `launch_models`, `api_selftest`, `inspect_status`, `view_logs`, `stop_service`
+     * Universal launcher: `restart_app`, `update_code`, `inspect_status`, `view_logs`, `stop_app`
+   * Never set `API_KEY` or `PORT` params unless the user asks: the control plane fills them so the gateway and the notebook agree.
    * For one-off inspection or custom scripts, call `colab_exec_code(runtime_id, code)` or `colab_exec_cells(runtime_id, cells=[...])`.
 5. **End-to-End ComfyUI & Creative Studio Generation**:
    * For direct live ComfyUI graph execution: `comfyui_list_workflows`, `comfyui_queue_workflow`, `comfyui_get_result`, `comfyui_interrupt`.
@@ -43,5 +49,13 @@ Obtain an **Agent Control Key** (`cwa_...`) from the Colab Web UI (`密钥与配
      * `studio_parse_prompts(raw_text)` to split raw Markdown storyboards or WebUI param dumps into structured shots.
      * `studio_submit_task(workflow_slug, prompt, project_name, width, height, frames, moss_variant, seedvr2_preset)` to create an immutable snapshot task and archive outputs into the gallery.
    * For OpenAI SDK clients: `POST /gateway/v1/images/generations` with a Conversation Virtual API Key (`cw_...`).
-6. **Always Tear Down to Save Compute Units (CU)**:
+   * Built-in Studio workflows store presets only. On a real ComfyUI a task runs the engine's workflow file saved on that machine (`studio_list_workflows` shows `graph_source` and `comfy_templates`); workflows with `graph_source == "none"` need a workflow JSON imported first (`PUT /api/studio/workflows/{id}/graph`, editor or API format).
+   * `comfyui_queue_workflow` also accepts workflows saved from the ComfyUI editor (by `workflow_name` or inline): they are converted to API format automatically. Nodes inside subgraphs are addressed as `<instance>:<node>` in `node_overrides`.
+   * Prompt, seed, size and frame count are applied by role; step counts driven by a workflow's own switches are left alone. If a task fails, read `error_message`: it names the ComfyUI node and reason.
+6. **Multimodal OpenAI-Compatible Gateway (Conversation Virtual API Key `cw_...`, base `<BASE_URL>/gateway/v1`)**:
+   * Chat: `chat/completions`, `messages` (Anthropic), `responses`, `completions` — all honour `"stream": true`.
+   * Retrieval: `embeddings`, `rerank`. Speech: `audio/speech`, `audio/transcriptions`, `audio/translations`.
+   * Media: `images/generations`, and asynchronous video via `POST videos` -> poll `GET videos/{id}` until `status == "completed"` -> `GET videos/{id}/content`.
+   * `GET models` returns `x_colab_capabilities`: only call routes the bound notebook supports. Any other upstream path is reachable through `<BASE_URL>/gateway/proxy/<session_name>/<path>`.
+7. **Always Tear Down to Save Compute Units (CU)**:
    * When the user's batch job is finished and outputs are saved, call `colab_stop_runtime(runtime_id)` so the GPU stops billing CU and cleans up temporary Cloudflare tunnels.

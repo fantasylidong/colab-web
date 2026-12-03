@@ -13,6 +13,7 @@ notebooks:
     default_gpu: G4
     default_port: 8188
     service_type: comfyui
+    capabilities: [image, video]
     health_path: /system_stats
     requires_drive: true
     startup_cells: [1, 2, 3, 4, 6]
@@ -59,6 +60,7 @@ notebooks:
     default_gpu: H100
     default_port: 8080
     service_type: llamacpp
+    capabilities: [chat, completions, anthropic, vision, tools, embeddings]
     health_path: /health
     requires_drive: false
     startup_cells: [1, 2, 3, 4]
@@ -94,6 +96,7 @@ notebooks:
     default_gpu: H100
     default_port: 8000
     service_type: vllm
+    capabilities: [chat, completions, anthropic, responses, vision, tools]
     health_path: /v1/models
     requires_drive: false
     startup_cells: [1, 2, 3, 4]
@@ -128,12 +131,244 @@ notebooks:
           ACTION: "停止服务"
         exposed_params: [ACTION]
 
+  Ollama_Multimodal_Station.ipynb:
+    title: "Ollama 多模态模型工作站"
+    description: "一键拉起 Ollama 模型库里的任意模型（对话 / 看图 / 工具调用 / 向量 / 语音），同时提供 OpenAI 与 Anthropic 兼容接口，前置 API Key 鉴权代理。T4 可跑小模型，大模型建议 L4 / A100。"
+    default_gpu: L4
+    default_port: 11434
+    service_type: ollama
+    capabilities: [chat, completions, anthropic, responses, vision, tools, embeddings, tts, stt]
+    health_path: /api/version
+    requires_drive: false
+    startup_cells: [1, 2, 3]
+    actions:
+      - name: pull_models
+        label: "追加拉取模型"
+        description: "不重启服务，直接从 Ollama 模型库再拉取一批模型（逗号分隔）。"
+        cells: [5]
+        default_params:
+          ACTION: "追加拉取模型"
+        exposed_params: [EXTRA_MODELS]
+      - name: benchmark_speed
+        label: "连通性与速度测试"
+        description: "对指定模型发送测试提示词并输出生成速度 (tok/s)。"
+        cells: [4]
+        exposed_params: [TEST_MODEL, TEST_PROMPT]
+      - name: inspect_status
+        label: "查看状态与已加载模型"
+        description: "输出 GPU、已拉取模型列表与当前驻留显存的模型。"
+        cells: [5]
+        default_params:
+          ACTION: "查看状态与已加载模型"
+        exposed_params: []
+      - name: view_logs
+        label: "查看服务日志"
+        description: "输出 Ollama 服务最近 60 行日志。"
+        cells: [5]
+        default_params:
+          ACTION: "查看最近 60 行日志"
+        exposed_params: []
+      - name: restart_service
+        label: "重启服务 / 调整运行参数"
+        description: "重新执行启动单元：可调整上下文长度、并发数、驻留时间与模型列表。"
+        cells: [3]
+        exposed_params: [MODELS, CONTEXT_LENGTH, KEEP_ALIVE, MAX_LOADED_MODELS, NUM_PARALLEL]
+      - name: stop_service
+        label: "停止 Ollama 服务"
+        description: "停止 Ollama 与鉴权代理进程（保留 Colab VM 与已下载模型）。"
+        cells: [5]
+        default_params:
+          ACTION: "停止 Ollama 服务"
+        exposed_params: []
+
+  Speaches_Audio_Station.ipynb:
+    title: "Speaches 语音工作站（STT + TTS）"
+    description: "OpenAI 兼容的语音服务：faster-whisper 语音转文字（/v1/audio/transcriptions）与 Kokoro / Piper 文字转语音（/v1/audio/speech），原生 API Key，T4 即可流畅运行。"
+    default_gpu: T4
+    default_port: 8000
+    service_type: speaches
+    capabilities: [stt, tts]
+    health_path: /health
+    requires_drive: false
+    startup_cells: [1, 2, 3]
+    actions:
+      - name: download_models
+        label: "追加下载语音模型"
+        description: "不重启服务，追加下载其他 Whisper / TTS 模型（逗号分隔的 Hugging Face 仓库 ID）。"
+        cells: [5]
+        default_params:
+          ACTION: "追加下载模型"
+        exposed_params: [MORE_MODELS]
+      - name: roundtrip_test
+        label: "语音回环测试"
+        description: "先把一句话合成为语音，再转写回文字，验证 TTS 与 STT 两条链路并输出耗时。"
+        cells: [4]
+        exposed_params: [TEST_TEXT, TEST_VOICE]
+      - name: inspect_status
+        label: "查看状态与已下载模型"
+        description: "输出 GPU、服务存活状态与已下载模型列表。"
+        cells: [5]
+        default_params:
+          ACTION: "查看状态与已下载模型"
+        exposed_params: []
+      - name: view_logs
+        label: "查看服务日志"
+        description: "输出 Speaches 最近 60 行日志。"
+        cells: [5]
+        default_params:
+          ACTION: "查看最近 60 行日志"
+        exposed_params: []
+      - name: restart_service
+        label: "重启服务 / 切换模型"
+        description: "重新执行启动单元：可切换语音转文字 / 文字转语音模型与推理精度。"
+        cells: [3]
+        exposed_params: [STT_MODEL, TTS_MODEL, EXTRA_MODELS, COMPUTE_TYPE, MODEL_TTL_SECONDS]
+      - name: stop_service
+        label: "停止语音服务"
+        description: "停止 Speaches 进程（保留 Colab VM 与已下载模型）。"
+        cells: [5]
+        default_params:
+          ACTION: "停止语音服务"
+        exposed_params: []
+
+  Infinity_Embedding_Rerank_Station.ipynb:
+    title: "Infinity 向量与重排工作站"
+    description: "为 RAG 提供 OpenAI 兼容的 /v1/embeddings 与 Cohere 风格的 /v1/rerank，可同时加载多个 Hugging Face 向量模型和重排模型，原生 API Key。"
+    default_gpu: T4
+    default_port: 7997
+    service_type: infinity
+    capabilities: [embeddings, rerank]
+    health_path: /v1/models
+    requires_drive: false
+    startup_cells: [1, 2, 3]
+    actions:
+      - name: switch_models
+        label: "切换向量 / 重排模型"
+        description: "重新执行启动单元，加载另一组向量模型与重排模型。"
+        cells: [3]
+        exposed_params: [EMBEDDING_MODELS, RERANK_MODELS, ENGINE, BATCH_SIZE]
+      - name: api_selftest
+        label: "向量与重排接口自检"
+        description: "对查询语句和示例文档执行向量化与重排，输出维度、耗时与排序结果。"
+        cells: [4]
+        exposed_params: [TEST_QUERY]
+      - name: inspect_status
+        label: "查看状态与已加载模型"
+        description: "输出 GPU、服务存活状态与已加载模型列表。"
+        cells: [5]
+        default_params:
+          ACTION: "查看状态与已加载模型"
+        exposed_params: []
+      - name: view_logs
+        label: "查看服务日志"
+        description: "输出 Infinity 最近 60 行日志。"
+        cells: [5]
+        default_params:
+          ACTION: "查看最近 60 行日志"
+        exposed_params: []
+      - name: stop_service
+        label: "停止 Infinity 服务"
+        description: "停止 Infinity 进程（保留 Colab VM 与模型缓存）。"
+        cells: [5]
+        default_params:
+          ACTION: "停止 Infinity 服务"
+        exposed_params: []
+
+  Xinference_AllInOne_Station.ipynb:
+    title: "Xinference 全模态一体工作站"
+    description: "一个服务覆盖 LLM / 向量 / 重排 / 生图 / 语音 / 视频，接口全部 OpenAI 兼容，自带模型库与 Web 管理界面；前置 API Key 鉴权代理。每个模型首次拉起会自动安装对应引擎。"
+    default_gpu: A100
+    default_port: 9997
+    service_type: xinference
+    capabilities: [chat, vision, embeddings, rerank, image, stt, tts, video]
+    health_path: /v1/models
+    requires_drive: false
+    startup_cells: [1, 2, 3]
+    actions:
+      - name: launch_models
+        label: "追加拉起模型"
+        description: "不重启服务，按 xinference launch 参数再拉起一批模型（多个用分号分隔）。"
+        cells: [5]
+        default_params:
+          ACTION: "追加拉起模型"
+        exposed_params: [EXTRA_LAUNCH_SPECS]
+      - name: api_selftest
+        label: "查看模型并做接口自检"
+        description: "列出已拉起的模型，并对向量模型做一次接口自检。"
+        cells: [4]
+        exposed_params: []
+      - name: inspect_status
+        label: "查看状态与已拉起模型"
+        description: "输出 GPU、服务存活状态与已拉起模型列表。"
+        cells: [5]
+        default_params:
+          ACTION: "查看状态与已拉起模型"
+        exposed_params: []
+      - name: view_logs
+        label: "查看服务日志"
+        description: "输出 Xinference 最近 60 行日志。"
+        cells: [5]
+        default_params:
+          ACTION: "查看最近 60 行日志"
+        exposed_params: []
+      - name: stop_service
+        label: "停止 Xinference 服务"
+        description: "停止 Xinference 与鉴权代理进程（保留 Colab VM 与模型缓存）。"
+        cells: [5]
+        default_params:
+          ACTION: "停止 Xinference 服务"
+        exposed_params: []
+
+  Universal_App_Launcher.ipynb:
+    title: "通用应用启动器（任意 GitHub 项目）"
+    description: "填仓库地址 + 安装命令 + 启动命令 + 端口，即可把任意带 HTTP 接口或网页界面的项目部署到 Colab GPU；应用无鉴权时自动前置 API Key 鉴权代理（支持流式与 WebSocket）。"
+    default_gpu: T4
+    default_port: 7860
+    service_type: generic
+    capabilities: []
+    health_path: /
+    requires_drive: false
+    startup_cells: [1, 2, 3]
+    actions:
+      - name: restart_app
+        label: "重启应用"
+        description: "重新执行启动单元：可修改启动命令、环境变量与鉴权方式。"
+        cells: [3]
+        exposed_params: [START_COMMAND, HEALTH_PATH, EXTRA_ENV, AUTH_MODE]
+      - name: update_code
+        label: "更新代码并重装依赖"
+        description: "重新执行拉取与安装单元（git fetch / checkout 并重跑安装命令）。"
+        cells: [2]
+        exposed_params: [GIT_REF, APT_PACKAGES, SETUP_COMMANDS]
+      - name: inspect_status
+        label: "查看应用状态"
+        description: "输出 GPU、应用存活状态与就绪检查结果。"
+        cells: [4]
+        default_params:
+          ACTION: "查看状态"
+        exposed_params: []
+      - name: view_logs
+        label: "查看应用日志"
+        description: "输出应用最近 80 行日志。"
+        cells: [4]
+        default_params:
+          ACTION: "查看最近 80 行日志"
+        exposed_params: []
+      - name: stop_app
+        label: "停止应用"
+        description: "停止应用与鉴权代理进程（保留 Colab VM）。"
+        cells: [4]
+        default_params:
+          ACTION: "停止应用"
+        exposed_params: []
+
   hello_gpu_test.ipynb:
     title: "Hello GPU 快速连通性测试"
     description: "轻量级 3 单元格示例 Notebook：检测 GPU/环境参数并启动最小 Python HTTP /health 服务，用于快速验证多账户调度与隧道链路。"
     default_gpu: T4
     default_port: 8000
     service_type: generic
+    capabilities: []
     health_path: /health
     requires_drive: false
     startup_cells: [1, 2]

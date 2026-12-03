@@ -4,7 +4,7 @@ import json
 import time
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -26,6 +26,8 @@ from ..schemas import (
     ConversationCreateRequest,
     ConversationMessageResponse,
     ConversationResponse,
+    ConversationSpeechOptionsResponse,
+    ConversationSpeechRequest,
     ConversationUpdateRequest,
     RuntimeLaunchRequest,
     RuntimeResponse,
@@ -34,6 +36,7 @@ from ..schemas import (
     VirtualApiKeyRevealResponse,
 )
 from ..security import decrypt_secret, encrypt_secret, generate_virtual_api_key
+from ..services import speech_service
 from ..services.gateway_service import gateway_service
 from ..services.notebook_engine import notebook_engine
 from ..services.orchestrator import orchestrator
@@ -442,6 +445,42 @@ async def chat_in_conversation(
         runtime_id=runtime.id,
         auto_woke=auto_woke,
     )
+
+
+# ---------- Text to speech (WebUI speech page) ----------
+
+
+@router.get("/{conv_id}/speech/options", response_model=ConversationSpeechOptionsResponse)
+async def conversation_speech_options(
+    conv_id: str,
+    _admin: AdminUser = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> ConversationSpeechOptionsResponse:
+    """Speech models and voices offered by the conversation's TTS server (never wakes it)."""
+    conv = await db.get(Conversation, conv_id)
+    if conv is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Conversation not found: {conv_id}",
+        )
+    return await speech_service.get_speech_options(db, conv)
+
+
+@router.post("/{conv_id}/speech")
+async def conversation_speech(
+    conv_id: str,
+    req: ConversationSpeechRequest,
+    _admin: AdminUser = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    """Synthesize speech with the conversation's TTS server and return the audio bytes."""
+    conv = await db.get(Conversation, conv_id)
+    if conv is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Conversation not found: {conv_id}",
+        )
+    return await speech_service.synthesize_speech(db, conv, req)
 
 
 @router.get("/{conv_id}/api-keys", response_model=List[VirtualApiKeyResponse])

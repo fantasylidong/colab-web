@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import copy
 import html
 import io
 import json
 import math
+import mimetypes
 import re
 import secrets
 import time
@@ -38,6 +40,7 @@ from ..schemas import (
     StudioWorkflowCreateRequest,
     StudioWorkflowResponse,
 )
+from .comfy_graph import WorkflowConversionError, graph_is_executable, is_ui_workflow
 from .comfyui_service import (
     DEFAULT_MOCK_WORKFLOW_GRAPH,
     comfyui_service,
@@ -48,6 +51,7 @@ from .comfyui_service import (
 BUILTIN_WORKFLOWS: List[Dict[str, Any]] = [
     {
         "slug": "minimax-h3-fl2va-t2v",
+        "comfy_templates": ["08_MiniMaxH3_T2V_AudioVideo.json", "video_minimax_h3_t2v.json"],
         "name": "MiniMax H3 · FL2VA 音画同步视频（文生 / 首尾帧）",
         "category": "video",
         "engine_family": "minimax_h3",
@@ -75,6 +79,7 @@ BUILTIN_WORKFLOWS: List[Dict[str, Any]] = [
     },
     {
         "slug": "minimax-h3-ref2va",
+        "comfy_templates": ["11_MiniMaxH3_R2V_Reference.json", "video_minimax_h3_r2v.json"],
         "name": "MiniMax H3 · Ref2VA 多参考图主体一致视频",
         "category": "video",
         "engine_family": "minimax_h3",
@@ -101,6 +106,7 @@ BUILTIN_WORKFLOWS: List[Dict[str, Any]] = [
     },
     {
         "slug": "minimax-h3-continue",
+        "comfy_templates": ["10_MiniMaxH3_I2V_Continuation.json", "video_minimax_h3_i2v_continuation.json"],
         "name": "MiniMax H3 · 路线 B 尾段惯性续写",
         "category": "video",
         "engine_family": "minimax_h3",
@@ -119,6 +125,7 @@ BUILTIN_WORKFLOWS: List[Dict[str, Any]] = [
     },
     {
         "slug": "minimax-h3-2k-regen",
+        "comfy_templates": ["12_MiniMaxH3_OpenRegenerate2K_IC.json", "open_h3_regenerate_2k_ic.json"],
         "name": "Open-H3-Regenerate-2K-IC · 2K 重绘精修",
         "category": "upscale",
         "engine_family": "minimax_h3",
@@ -136,6 +143,7 @@ BUILTIN_WORKFLOWS: List[Dict[str, Any]] = [
     },
     {
         "slug": "wan22-t2v-14b",
+        "comfy_templates": ["01_Wan2.2_14B_T2V_PRO6000.json", "video_wan2_2_14B_t2v.json"],
         "name": "Wan 2.2 · 14B 双专家文生视频（PRO 6000 满血）",
         "category": "video",
         "engine_family": "wan22",
@@ -161,6 +169,7 @@ BUILTIN_WORKFLOWS: List[Dict[str, Any]] = [
     },
     {
         "slug": "ltx25-av-22b",
+        "comfy_templates": ["04_LTX2.5_T2V_AudioVideo.json", "video_ltx2_5_t2v.json"],
         "name": "LTX-2.5 · 22B 原生音画同步 + 2x 空间放大",
         "category": "video",
         "engine_family": "ltx25",
@@ -178,6 +187,7 @@ BUILTIN_WORKFLOWS: List[Dict[str, Any]] = [
     },
     {
         "slug": "hunyuan15-720p",
+        "comfy_templates": ["06_Hunyuan1.5_720p_T2V_PRO6000.json", "video_hunyuan_video_1.5_720p_t2v.json"],
         "name": "HunyuanVideo 1.5 · 720p 电影质感",
         "category": "video",
         "engine_family": "hunyuan15",
@@ -254,6 +264,17 @@ SEEDVR2_PRESETS: Dict[str, Dict[str, Any]] = {
     "balanced": {"short_edge": 768, "batch_frames": 13, "overlap_frames": 3, "blocks_to_swap": 8},
     "low_vram": {"short_edge": 512, "batch_frames": 9, "overlap_frames": 2, "blocks_to_swap": 16},
 }
+
+
+# Built-in workflows do not embed a graph. On a real ComfyUI they run the workflow file of the same
+# engine found in that machine's saved workflows (the video station notebook syncs the official
+# templates there under these names; the second name is the upstream template's own file name).
+COMFY_TEMPLATE_CANDIDATES: Dict[str, List[str]] = {
+    meta["slug"]: list(meta["comfy_templates"]) for meta in BUILTIN_WORKFLOWS if meta.get("comfy_templates")
+}
+
+_IMAGE_LOADER_INPUTS = {"LoadImage": "image", "LoadImageMask": "image"}
+_VIDEO_LOADER_INPUTS = {"LoadVideo": "file", "VHS_LoadVideo": "video"}
 
 
 def _studio_media_dir() -> Path:
@@ -763,6 +784,14 @@ class StudioService:
             for item in (raw_loras if isinstance(raw_loras, list) else [])
             if isinstance(item, dict) and item.get("name")
         ]
+        graph = _safe_json_loads(wf.workflow_json, {})
+        templates = COMFY_TEMPLATE_CANDIDATES.get(wf.slug, [])
+        if graph_is_executable(graph):
+            graph_source = "api"
+        elif is_ui_workflow(graph):
+            graph_source = "editor"
+        else:
+            graph_source = "comfy_template" if templates else "none"
         return StudioWorkflowResponse(
             id=wf.id,
             slug=wf.slug,
@@ -770,7 +799,9 @@ class StudioService:
             category=wf.category,
             engine_family=wf.engine_family,
             description=wf.description,
-            workflow_json=_safe_json_loads(wf.workflow_json, {}),
+            workflow_json=graph,
+            graph_source=graph_source,
+            comfy_templates=templates if graph_source == "comfy_template" else [],
             default_params=_safe_json_loads(wf.default_params_json, {}),
             lora_slots=loras,
             tags=_safe_json_loads(wf.tags_json, []),
@@ -934,6 +965,9 @@ class StudioService:
 
         snap_to_store = dict(aligned_params)
         snap_to_store["_alignment_notes"] = notes
+        if req.node_overrides:
+            # Needed again when the runnable graph is only resolved at dispatch time.
+            snap_to_store["node_overrides"] = dict(req.node_overrides)
 
         # Resolve target runtime if omitted (pick running ComfyUI runtime if available)
         runtime_id = req.runtime_id
@@ -1006,6 +1040,21 @@ class StudioService:
         try:
             rt = await db.get(RuntimeInstance, task.runtime_id) if task.runtime_id else None
             if rt is not None and rt.status == "running":
+                if not is_mock:
+                    dispatch_notes: List[str] = []
+                    if not graph_is_executable(frozen_graph):
+                        # No embedded runnable graph: use the editor-format workflow imported into
+                        # Studio, or this engine's workflow file saved on the ComfyUI machine.
+                        frozen_graph, dispatch_notes = await self._resolve_runnable_graph(db, rt, task, snap)
+                    if isinstance(snap, dict):
+                        dispatch_notes += await self._attach_reference_media(db, rt, frozen_graph, snap)
+                    if dispatch_notes:
+                        # The snapshot records exactly what was sent, and why.
+                        task.frozen_graph_json = json.dumps(frozen_graph, ensure_ascii=False)
+                        if isinstance(snap, dict):
+                            snap["_alignment_notes"] = [*snap.get("_alignment_notes", []), *dispatch_notes]
+                            task.params_snapshot_json = json.dumps(snap, ensure_ascii=False)
+                        await db.commit()
                 queued = await comfyui_service.queue_workflow(
                     db,
                     rt.id,
@@ -1061,6 +1110,186 @@ class StudioService:
             await db.commit()
             await db.refresh(task)
             return task
+
+    async def _resolve_runnable_graph(
+        self,
+        db: AsyncSession,
+        rt: RuntimeInstance,
+        task: StudioTask,
+        snap: Dict[str, Any],
+    ) -> Tuple[Dict[str, Any], List[str]]:
+        """Build the graph actually sent to ComfyUI for a task whose workflow has no API graph."""
+        notes: List[str] = []
+        wf = (
+            await db.execute(select(StudioWorkflow).where(StudioWorkflow.slug == task.workflow_slug))
+        ).scalar_one_or_none()
+        source = _safe_json_loads(wf.workflow_json, {}) if wf is not None else {}
+
+        if is_ui_workflow(source):
+            raw = source
+            notes.append("使用创作工坊中导入的编辑器格式工作流，派发时已自动转换为可执行格式")
+        else:
+            candidates = COMFY_TEMPLATE_CANDIDATES.get(task.workflow_slug, [])
+            path = await comfyui_service.find_workflow_file(rt, candidates) if candidates else None
+            if path is None:
+                hint = (
+                    f"或把该引擎的工作流以「{candidates[0]}」为文件名保存到这台 ComfyUI 的工作流目录"
+                    if candidates
+                    else "该工作流没有对应的官方模板"
+                )
+                raise RuntimeError(
+                    f"工作流「{task.workflow_name}」没有可执行的节点图。请在创作工坊「工作流」页点它的"
+                    f"「导入节点图」，粘贴 ComfyUI 工作流 JSON（编辑器保存的或 API 格式均可），{hint}。"
+                )
+            raw = await comfyui_service.load_workflow_file(rt, path)
+            notes.append(f"使用 ComfyUI 上的工作流文件「{path}」")
+
+        try:
+            prompt, warnings = await comfyui_service.to_prompt_graph(rt, raw)
+        except WorkflowConversionError as exc:
+            raise RuntimeError(str(exc)) from exc
+        notes.extend(warnings)
+        if not graph_is_executable(prompt):
+            raise RuntimeError(f"工作流「{task.workflow_name}」转换后仍没有节点连线，无法执行。")
+
+        prompt, changes = patch_comfyui_workflow(
+            prompt,
+            positive_prompt=task.prompt or None,
+            negative_prompt=task.negative_prompt or None,
+            seed=snap.get("seed"),
+            steps=snap.get("steps"),
+            width=snap.get("width"),
+            height=snap.get("height"),
+            frames=snap.get("frames"),
+            node_overrides=snap.get("node_overrides") or None,
+        )
+        if snap.get("steps") is not None and not any(".steps" in c or "steps)" in c for c in changes):
+            notes.append("步数由工作流内部的开关/分段逻辑决定，未覆盖（需要时用 node_overrides 指定具体节点）")
+
+        # LoRA slots only apply where the slot's node really exists in this graph.
+        for lora in snap.get("loras") or []:
+            node_id = str((lora or {}).get("node_id") or "")
+            node = prompt.get(node_id)
+            if node_id and isinstance(node, dict) and "lora_name" in (node.get("inputs") or {}):
+                enabled = bool(lora.get("enabled", True))
+                node["inputs"]["lora_name"] = str(lora["name"])
+                node["inputs"]["strength_model"] = float(lora.get("strength_model", 1.0)) if enabled else 0.0
+                if "strength_clip" in node["inputs"]:
+                    node["inputs"]["strength_clip"] = float(lora.get("strength_clip", 1.0)) if enabled else 0.0
+
+        return prompt, notes
+
+    async def _attach_reference_media(
+        self,
+        db: AsyncSession,
+        rt: RuntimeInstance,
+        prompt: Dict[str, Any],
+        snap: Dict[str, Any],
+    ) -> List[str]:
+        """Upload the task's reference images/videos to ComfyUI and point the loader nodes at them."""
+        asset_ids = [str(a) for a in (snap.get("reference_asset_ids") or []) if a]
+        if not asset_ids:
+            return []
+        image_slots = [
+            (node_id, _IMAGE_LOADER_INPUTS[node["class_type"]])
+            for node_id, node in prompt.items()
+            if isinstance(node, dict) and node.get("class_type") in _IMAGE_LOADER_INPUTS
+        ]
+        video_slots = [
+            (node_id, _VIDEO_LOADER_INPUTS[node["class_type"]])
+            for node_id, node in prompt.items()
+            if isinstance(node, dict) and node.get("class_type") in _VIDEO_LOADER_INPUTS
+        ]
+        notes: List[str] = []
+        unused = 0
+        for asset_id in asset_ids:
+            asset = await db.get(GalleryAsset, asset_id)
+            if asset is None:
+                notes.append(f"参考素材 {asset_id} 不存在，已忽略")
+                continue
+            slots = video_slots if asset.kind == "video" else image_slots
+            if not slots:
+                unused += 1
+                continue
+            if asset.local_path and Path(asset.local_path).is_file():
+                content = Path(asset.local_path).read_bytes()
+            elif asset.remote_url:
+                content = await comfyui_service.download(asset.remote_url)
+            else:
+                notes.append(f"参考素材「{asset.filename}」没有可读取的文件，已忽略")
+                continue
+            uploaded = await comfyui_service.upload_input_file(rt, f"{asset.id}_{asset.filename}", content)
+            node_id, input_name = slots.pop(0)
+            prompt[node_id]["inputs"][input_name] = uploaded
+            notes.append(f"参考素材「{asset.filename}」已上传并接入节点 {node_id}")
+        if unused:
+            notes.append(f"有 {unused} 个参考素材未使用：工作流里没有更多对应的加载节点")
+        return notes
+
+    async def refresh_task(
+        self,
+        db: AsyncSession,
+        task: StudioTask,
+        wait_seconds: float = 0.0,
+    ) -> StudioTask:
+        """Collect the outputs of a dispatched task whose ComfyUI job outlived the dispatch call.
+
+        ``dispatch_task`` only waits a few seconds; real image/video jobs take minutes, so without this
+        the task would stay "running" forever and its artifacts would never reach the gallery.
+        """
+        if task.status != "running" or not task.remote_prompt_id or not task.runtime_id:
+            return task
+        rt = await db.get(RuntimeInstance, task.runtime_id)
+        if rt is None or rt.status != "running":
+            return task
+        try:
+            res = await comfyui_service.get_job_result(
+                db, rt.id, task.remote_prompt_id, wait_seconds=wait_seconds
+            )
+        except Exception:
+            # Transient upstream hiccup: keep the task running and let the next poll retry.
+            return task
+
+        if res.status == "completed" and res.outputs:
+            account_name = ""
+            if task.account_id:
+                acc = await db.get(ColabAccount, task.account_id)
+                if acc:
+                    account_name = acc.name
+            snap = _safe_json_loads(task.params_snapshot_json, {})
+            is_mock = get_settings().colab_provider.strip().lower() == "mock"
+            await self._archive_outputs_for_task(
+                db, task, snap if isinstance(snap, dict) else {}, account_name, res.outputs, is_mock=is_mock
+            )
+            task.status = "completed"
+            task.progress_pct = 100
+            task.completed_at = utcnow()
+        elif res.status == "error":
+            task.status = "failed"
+            task.error_message = f"ComfyUI execution error: {res.messages}"
+            task.completed_at = utcnow()
+        else:
+            return task
+        await db.commit()
+        await db.refresh(task)
+        return task
+
+    async def wait_for_task(
+        self,
+        db: AsyncSession,
+        task: StudioTask,
+        timeout_seconds: float,
+    ) -> StudioTask:
+        """Block (up to ``timeout_seconds``) until a dispatched task reaches a terminal state."""
+        deadline = time.monotonic() + max(0.0, timeout_seconds)
+        while task.status == "running" and task.remote_prompt_id:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            task = await self.refresh_task(db, task, wait_seconds=min(remaining, 20.0))
+            if task.status == "running":
+                await asyncio.sleep(min(2.0, max(0.0, deadline - time.monotonic())))
+        return task
 
     async def _archive_mock_local_asset(
         self,
@@ -1158,7 +1387,9 @@ class StudioService:
         height = int(snap.get("height") or 768)
         duration = float(snap["actual_duration_sec"]) if snap.get("actual_duration_sec") else None
         for out in outputs:
-            mime = "video/mp4" if out.kind == "video" else "image/png"
+            mime = mimetypes.guess_type(out.filename)[0] or (
+                "video/mp4" if out.kind == "video" else "audio/flac" if out.kind == "audio" else "image/png"
+            )
             asset = GalleryAsset(
                 project_id=task.project_id,
                 task_id=task.id,

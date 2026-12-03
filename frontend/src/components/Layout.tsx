@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import {
   Activity,
+  AudioLines,
   BookOpen,
   Cloud,
   Cpu,
@@ -36,6 +37,7 @@ const NAV_ITEMS: Array<{
 }> = [
   { id: 'dashboard', label: '总览', sublabel: 'Dashboard', icon: LayoutDashboard },
   { id: 'studio', label: '创作工坊与图库', sublabel: 'Studio & Gallery', icon: Palette },
+  { id: 'speech', label: '语音生成', sublabel: 'Text to Speech', icon: AudioLines },
   { id: 'conversations', label: '对话与路由', sublabel: 'Gateway & Chat', icon: MessageSquare },
   { id: 'accounts', label: 'Colab 账户', sublabel: 'OAuth / ADC', icon: Users },
   { id: 'notebooks', label: '笔记模板', sublabel: 'Notebooks', icon: BookOpen },

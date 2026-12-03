@@ -188,9 +188,40 @@ def _infer_service_type(filename: str) -> str:
         return "comfyui"
     if "vllm" in low:
         return "vllm"
+    if "ollama" in low:
+        return "ollama"
     if "llama" in low or "gguf" in low:
         return "llamacpp"
+    if "speaches" in low or "whisper" in low:
+        return "speaches"
+    if "infinity" in low:
+        return "infinity"
+    if "xinference" in low:
+        return "xinference"
     return "generic"
+
+
+# Fallback capabilities when manifests.yaml does not declare them explicitly.
+DEFAULT_CAPABILITIES: Dict[str, List[str]] = {
+    "comfyui": ["image", "video"],
+    "vllm": ["chat", "completions", "anthropic", "responses", "vision", "tools"],
+    "llamacpp": ["chat", "completions", "anthropic", "vision", "tools", "embeddings"],
+    "ollama": ["chat", "completions", "anthropic", "vision", "tools", "embeddings"],
+    "speaches": ["stt", "tts"],
+    "infinity": ["embeddings", "rerank"],
+    "xinference": ["chat", "vision", "embeddings", "rerank", "image", "stt", "tts"],
+}
+
+
+def _resolve_capabilities(raw: Any, service_type: str) -> List[str]:
+    if isinstance(raw, list):
+        seen: List[str] = []
+        for item in raw:
+            cap = str(item).strip().lower()
+            if cap and cap not in seen:
+                seen.append(cap)
+        return seen
+    return list(DEFAULT_CAPABILITIES.get(service_type, []))
 
 
 def _clean_markdown_text(text: str) -> str:
@@ -370,13 +401,15 @@ class NotebookEngine:
                     )
                 )
 
+        service_type = str(manifest.get("service_type") or _infer_service_type(filename))
         return NotebookInfo(
             id=stem,
             filename=filename,
             title=str(manifest.get("title") or inferred_title),
             description=str(manifest.get("description") or inferred_desc or f"Colab Notebook ({filename})"),
             path=str(path.resolve()),
-            service_type=str(manifest.get("service_type") or _infer_service_type(filename)),
+            service_type=service_type,
+            capabilities=_resolve_capabilities(manifest.get("capabilities"), service_type),
             default_gpu=str(manifest.get("default_gpu") or "T4"),
             default_port=int(manifest.get("default_port") or default_port),
             health_path=str(manifest.get("health_path") or "/health"),
@@ -501,6 +534,20 @@ class NotebookEngine:
         ]
         for k, v in merged_env.items():
             env_cell_lines.append(f"os.environ[{json.dumps(k)}] = {json.dumps(v)}\n")
+        # Unattended runs have nobody to answer prompts: fail fast with a clear message instead of hanging.
+        env_cell_lines.extend(
+            [
+                "def _colab_web_no_prompt(prompt='', *args, **kwargs):\n",
+                "    raise RuntimeError('[Colab Web] 无人值守运行不支持交互输入（' + str(prompt).strip() + '）。'\n",
+                "                       '请改用启动参数或「密钥与配置库」注入环境变量。')\n",
+                "try:\n",
+                "    import builtins as _cw_builtins, getpass as _cw_getpass\n",
+                "    _cw_builtins.input = _colab_web_no_prompt\n",
+                "    _cw_getpass.getpass = _colab_web_no_prompt\n",
+                "except Exception:\n",
+                "    pass\n",
+            ]
+        )
         env_cell_lines.append(
             "colab_web_emit('env_ready', notebook="
             + json.dumps(nb_info.id)

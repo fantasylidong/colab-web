@@ -1,0 +1,339 @@
+"""Station notebooks: generated artifacts stay in sync, the embedded auth proxy really guards a keyless
+service, the Universal launcher runs end to end, and the orchestrator owns the managed parameters."""
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import json
+import socket
+import subprocess
+import sys
+from pathlib import Path
+from typing import Dict
+
+import httpx
+import pytest
+from sqlalchemy import select
+
+from app.models import RuntimeInstance
+from app.services.notebook_engine import notebook_engine
+from app.services.orchestrator import RuntimeOrchestrator
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+STATION_DIR = REPO_ROOT / "templates" / "station"
+STATION_NOTEBOOKS = {
+    "Ollama_Multimodal_Station": ("ollama", 11434),
+    "Speaches_Audio_Station": ("speaches", 8000),
+    "Infinity_Embedding_Rerank_Station": ("infinity", 7997),
+    "Xinference_AllInOne_Station": ("xinference", 9997),
+    "Universal_App_Launcher": ("generic", 7860),
+}
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def test_generated_notebooks_are_in_sync_with_their_sources() -> None:
+    result = subprocess.run(
+        [sys.executable, str(STATION_DIR / "build_notebooks.py"), "--check"], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_station_notebooks_parse_compile_and_follow_the_managed_param_convention(test_settings) -> None:
+    for notebook_id, (service_type, port) in STATION_NOTEBOOKS.items():
+        nb = notebook_engine.get_notebook(notebook_id)
+        assert nb.service_type == service_type and nb.default_port == port
+        assert nb.requires_drive is False  # auto-wake cannot answer an interactive Drive prompt
+        assert nb.startup_cells == [1, 2, 3]
+
+        # The control plane owns these two form fields (see RuntimeOrchestrator._apply_managed_params).
+        by_name = {p.name: p for p in nb.params}
+        assert by_name["API_KEY"].default == "" and by_name["PORT"].default == port
+        assert len(by_name) == len(nb.params), f"{notebook_id}: duplicate #@param names"
+
+        for action in nb.actions:
+            assert action.cells, f"{notebook_id}:{action.name} runs no cells"
+            for param in [*action.exposed_params, *action.default_params]:
+                assert param in by_name, f"{notebook_id}:{action.name} references unknown param {param}"
+            for name, value in action.default_params.items():
+                choices = by_name[name].choices
+                assert not choices or value in choices, f"{notebook_id}:{action.name} invalid {name}={value!r}"
+
+        raw = json.loads(Path(nb.path).read_text(encoding="utf-8"))
+        for cell in raw["cells"]:
+            if cell["cell_type"] == "code":
+                source = "".join(cell["source"])
+                compile(source, f"{notebook_id}:{cell['id']}", "exec")
+                # Unattended runs must never block on a prompt.
+                assert "getpass(" not in source and "input(" not in source
+
+
+@pytest.fixture
+def tmp_notebook_with_tunnel_param(test_settings) -> str:
+    """A minimal uploaded notebook exposing the CLOUDFLARE_HOSTNAME form field."""
+    notebook = {
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": {},
+        "cells": [
+            {
+                "cell_type": "code",
+                "metadata": {},
+                "outputs": [],
+                "execution_count": None,
+                "source": [
+                    'CLOUDFLARE_HOSTNAME = "stale.example.com" #@param {type:"string"}\n',
+                    'API_KEY = "" #@param {type:"string"}\n',
+                ],
+            }
+        ],
+    }
+    info = notebook_engine.save_uploaded_notebook("tunnel_param_demo.ipynb", json.dumps(notebook).encode("utf-8"))
+    return info.id
+
+
+def test_managed_params_fill_api_key_and_tunnel_hostname_without_touching_user_values(
+    test_settings, tmp_notebook_with_tunnel_param
+) -> None:
+    apply = RuntimeOrchestrator._apply_managed_params
+
+    filled = apply("Ollama_Multimodal_Station", {"MODELS": "qwen3:8b"}, service_api_key="sk-cw-generated")
+    assert filled == {"MODELS": "qwen3:8b", "API_KEY": "sk-cw-generated"}
+
+    pinned = apply("Ollama_Multimodal_Station", {"API_KEY": "sk-user-pinned"}, service_api_key="sk-cw-generated")
+    assert pinned["API_KEY"] == "sk-user-pinned"
+
+    # CLOUDFLARE_HOSTNAME (used by notebooks that start their own named tunnel) follows the ingress
+    # provisioned for the runtime; a leftover default without any token is blanked so the notebook
+    # never prompts for one. The WebUI always submits the notebook default, hence the explicit value.
+    tunnel_nb = tmp_notebook_with_tunnel_param
+    submitted = {"CLOUDFLARE_HOSTNAME": "stale.example.com"}
+    assert apply(tunnel_nb, submitted, "k", cf_hostname="gpu.example.com")["CLOUDFLARE_HOSTNAME"] == "gpu.example.com"
+    assert apply(tunnel_nb, submitted, "k")["CLOUDFLARE_HOSTNAME"] == ""
+    assert apply(tunnel_nb, submitted, "k", has_own_tunnel_token=True)["CLOUDFLARE_HOSTNAME"] == "stale.example.com"
+    assert submitted == {"CLOUDFLARE_HOSTNAME": "stale.example.com"}  # caller's dict is not mutated
+
+    # Notebooks without an API_KEY field are left alone; unknown notebooks do not raise.
+    assert apply("hello_gpu_test", {"GREETING": "hi"}, service_api_key="k") == {"GREETING": "hi"}
+    assert apply("no_such_notebook", {"A": 1}, service_api_key="k") == {"A": 1}
+
+
+@pytest.mark.asyncio
+async def test_launch_follows_port_and_api_key_overrides(
+    client: httpx.AsyncClient, admin_headers: Dict[str, str], db_session
+) -> None:
+    account = (
+        await client.post(
+            "/api/accounts/import-adc",
+            headers=admin_headers,
+            json={
+                "name": "acct-launch",
+                "email": "launch@colab.test",
+                "tier": "pro",
+                "adc_json": json.dumps(
+                    {
+                        "type": "authorized_user",
+                        "client_id": "c.apps.googleusercontent.com",
+                        "client_secret": "s",
+                        "refresh_token": "1//r",
+                    }
+                ),
+            },
+        )
+    ).json()
+
+    async def launch(params: Dict[str, object]) -> RuntimeInstance:
+        resp = await client.post(
+            "/api/runtimes/launch",
+            headers=admin_headers,
+            json={
+                "account_id": account["id"],
+                "notebook_id": "Infinity_Embedding_Rerank_Station",
+                "gpu_type": "T4",
+                "mount_drive": False,
+                "params": params,
+            },
+        )
+        assert resp.status_code in (200, 201), resp.text
+        return (
+            await db_session.execute(select(RuntimeInstance).where(RuntimeInstance.id == resp.json()["id"]))
+        ).scalar_one()
+
+    default_rt = await launch({})
+    assert default_rt.remote_port == 7997
+    assert default_rt.service_api_key.startswith("sk-cw-")
+    # The generated key is injected at launch time only; it must not be persisted into the stored
+    # (and later "remembered") parameters, or the next launch would mistake it for a user-pinned key.
+    assert "API_KEY" not in json.loads(default_rt.params_json)
+
+    custom_rt = await launch({"PORT": 9123, "API_KEY": "sk-user-pinned-key"})
+    assert custom_rt.remote_port == 9123
+    assert custom_rt.service_api_key == "sk-user-pinned-key"
+
+
+def _load_proxy_module():
+    spec = importlib.util.spec_from_file_location("colab_web_auth_proxy", STATION_DIR / "colab_web_auth_proxy.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.asyncio
+async def test_auth_proxy_guards_a_keyless_upstream() -> None:
+    aiohttp = pytest.importorskip("aiohttp")
+    from aiohttp import web
+
+    proxy_module = _load_proxy_module()
+    seen: Dict[str, object] = {}
+
+    async def echo(request: web.Request) -> web.Response:
+        seen["authorization"] = request.headers.get("Authorization")
+        seen["x_api_key"] = request.headers.get("x-api-key")
+        seen["body"] = await request.read()
+        return web.json_response({"path": request.path_qs, "method": request.method})
+
+    async def stream(request: web.Request) -> web.StreamResponse:
+        response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await response.prepare(request)
+        for index in range(3):
+            await response.write(f"data: chunk-{index}\n\n".encode())
+            await asyncio.sleep(0.01)
+        return response
+
+    async def websocket(request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        async for msg in ws:
+            await ws.send_str(f"echo:{msg.data}")
+        return ws
+
+    upstream_app = web.Application()
+    upstream_app.router.add_route("*", "/echo", echo)
+    upstream_app.router.add_get("/stream", stream)
+    upstream_app.router.add_get("/ws", websocket)
+
+    async def health(request: web.Request) -> web.Response:
+        return web.json_response({"ok": True})
+
+    upstream_app.router.add_get("/health", health)
+
+    upstream_port, proxy_port = _free_port(), _free_port()
+    api_key = "sk-proxy-secret"
+    runners = []
+    try:
+        for app, port in (
+            (upstream_app, upstream_port),
+            (proxy_module.build_app(api_key, f"http://127.0.0.1:{upstream_port}", ["/health"]), proxy_port),
+        ):
+            runner = web.AppRunner(app)
+            await runner.setup()
+            await web.TCPSite(runner, "127.0.0.1", port).start()
+            runners.append(runner)
+
+        base = f"http://127.0.0.1:{proxy_port}"
+        async with httpx.AsyncClient(base_url=base) as http:
+            # No key / wrong key -> rejected before reaching the upstream
+            assert (await http.get("/echo")).status_code == 401
+            wrong = await http.get("/echo", headers={"Authorization": "Bearer nope"})
+            assert wrong.status_code == 401 and wrong.json()["error"]["code"] == "invalid_api_key"
+            assert seen == {}
+
+            # Explicitly opened paths (health checks) need no key; nothing else is implicitly open
+            assert (await http.get("/health")).status_code == 200
+            assert (await http.get("/healthz")).status_code == 401
+
+            # Bearer and x-api-key both work; the credential is stripped before the upstream sees it
+            ok = await http.post("/echo?x=1", headers={"Authorization": f"Bearer {api_key}"}, content=b"payload")
+            assert ok.status_code == 200 and ok.json() == {"path": "/echo?x=1", "method": "POST"}
+            assert seen["authorization"] is None and seen["body"] == b"payload"
+            assert (await http.get("/echo", headers={"x-api-key": api_key})).status_code == 200
+            assert seen["x_api_key"] is None
+
+            # Streaming responses pass through
+            streamed = await http.get("/stream", headers={"Authorization": f"Bearer {api_key}"})
+            assert streamed.text == "data: chunk-0\n\ndata: chunk-1\n\ndata: chunk-2\n\n"
+
+            # Browser bootstrap: ?cw_token=<key> sets a cookie and redirects to the clean URL
+            boot = await http.get(f"/echo?cw_token={api_key}&keep=1")
+            assert boot.status_code == 302 and boot.headers["location"] == "/echo?keep=1"
+            assert "cw_token=" in boot.headers["set-cookie"] and "HttpOnly" in boot.headers["set-cookie"]
+            # The client's cookie jar now holds the cookie, so a plain request is authorized.
+            assert (await http.get("/echo")).status_code == 200
+
+        async with httpx.AsyncClient(base_url=base) as fresh:
+            assert (await fresh.get("/echo?cw_token=wrong")).status_code == 401
+
+        # WebSocket traffic is relayed too (Gradio / ComfyUI style UIs), and is key-protected
+        async with aiohttp.ClientSession() as session:
+            async with session.ws_connect(f"{base}/ws", headers={"Authorization": f"Bearer {api_key}"}) as ws:
+                await ws.send_str("ping")
+                assert (await ws.receive_str(timeout=5)) == "echo:ping"
+            with pytest.raises(aiohttp.WSServerHandshakeError):
+                await session.ws_connect(f"{base}/ws")
+    finally:
+        for runner in runners:
+            await runner.cleanup()
+
+
+def test_universal_launcher_runs_end_to_end(tmp_path: Path, monkeypatch, test_settings) -> None:
+    """Execute the real notebook cells (patched by the engine exactly like a launch would) on this
+    machine: start a demo server behind the auth proxy, verify the key is enforced, then stop it."""
+    pytest.importorskip("aiohttp")
+    home = tmp_path / "station"
+    home.mkdir()
+    monkeypatch.setenv("CW_STATION_HOME", str(home))
+    monkeypatch.delenv("COLAB_WEB_MANAGED", raising=False)
+    monkeypatch.delenv("API_KEY", raising=False)
+    monkeypatch.syspath_prepend(str(home))
+    sys.modules.pop("cw_station", None)
+
+    port = _free_port()
+    api_key = "sk-launcher-test-key"
+    patched = tmp_path / "patched.ipynb"
+    notebook_engine.build_patched_notebook(
+        "Universal_App_Launcher",
+        params={
+            "USE_ISOLATED_VENV": False,
+            "ENABLE_PUBLIC_TUNNEL": False,
+            "PORT": port,
+            "API_KEY": api_key,
+            "START_COMMAND": f"{sys.executable} -m http.server {{PORT}} --bind 127.0.0.1",
+            "WAIT_TIMEOUT_MINUTES": 1,
+            "ACTION": "停止应用",
+        },
+        env_inject={},
+        output_path=patched,
+        selected_cells=[1, 2, 3, 4],
+    )
+    cells = ["".join(c["source"]) for c in json.loads(patched.read_text(encoding="utf-8"))["cells"]]
+    setup_cell, install_cell, start_cell, ops_cell = cells[1:]  # cells[0] is the env-injection cell
+
+    def run_cell(source: str) -> None:
+        exec(compile(source, "<notebook-cell>", "exec"), {"__name__": "__main__"})
+
+    run_cell(setup_cell)
+    import cw_station as cw
+
+    try:
+        run_cell(install_cell)
+        run_cell(start_cell)
+
+        state = cw.read_state("app")
+        assert state["port"] == port and state["app_port"] == port + 1 and state["auth_proxy"] is True
+        assert cw.pid_alive(state["pids"]["server"]) and cw.pid_alive(state["pids"]["proxy"])
+
+        public = f"http://127.0.0.1:{port}/"
+        assert cw.http_request(public)[0] == 401
+        assert cw.http_request(public, headers={"Authorization": "Bearer wrong"})[0] == 401
+        status, body = cw.http_request(public, headers=cw.auth_headers(api_key))
+        assert status == 200 and b"Directory listing" in body
+    finally:
+        run_cell(ops_cell)  # ACTION = 停止应用
+        sys.modules.pop("cw_station", None)
+
+    assert cw.http_request(f"http://127.0.0.1:{port}/", headers=cw.auth_headers(api_key))[0] == 0
+    assert not cw.pid_alive(state["pids"]["proxy"])

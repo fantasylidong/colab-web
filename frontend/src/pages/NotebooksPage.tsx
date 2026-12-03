@@ -18,7 +18,13 @@ import {
   Upload,
 } from 'lucide-react';
 import { api } from '../lib/api';
-import { formatDateTime, GPU_OPTIONS, SERVICE_TYPE_META } from '../lib/format';
+import {
+  CAPABILITY_LABELS,
+  formatDateTime,
+  GPU_OPTIONS,
+  SERVICE_TYPE_META,
+  sortCapabilities,
+} from '../lib/format';
 import type {
   AccountResponse,
   CloudflareMode,
@@ -922,6 +928,18 @@ export const NotebooksPage: React.FC<NotebooksPageProps> = ({
                     <p className="mt-2 line-clamp-2 text-xs leading-relaxed text-slate-400">
                       {nb.description}
                     </p>
+                  )}
+                  {(nb.capabilities?.length ?? 0) > 0 && (
+                    <ul className="mt-3 flex flex-wrap gap-1.5" aria-label="支持的能力">
+                      {sortCapabilities(nb.capabilities).map((cap) => (
+                        <li
+                          key={cap}
+                          className="rounded border border-hairline bg-well px-1.5 py-0.5 text-[10px] text-slate-300"
+                        >
+                          {CAPABILITY_LABELS[cap] ?? cap}
+                        </li>
+                      ))}
+                    </ul>
                   )}
                 </div>
 
