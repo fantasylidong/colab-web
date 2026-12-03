@@ -340,4 +340,5 @@ def announce(station, port, api_key, public_url="", routes=(), extra=None):
     for route in routes:
         print(f"   · {route}")
     print("=" * 72)
-    return info
+    # Deliberately returns nothing: as the last expression of a cell, a returned dict would be echoed
+    # into the output (and the control plane's logs) together with the service key.

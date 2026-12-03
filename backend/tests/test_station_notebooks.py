@@ -331,6 +331,8 @@ def test_universal_launcher_runs_end_to_end(tmp_path: Path, monkeypatch, test_se
         assert cw.http_request(public, headers={"Authorization": "Bearer wrong"})[0] == 401
         status, body = cw.http_request(public, headers=cw.auth_headers(api_key))
         assert status == 200 and b"Directory listing" in body
+        # Announcing readiness must not hand the key back to the cell (it would be echoed to the logs).
+        assert cw.announce("probe", port, api_key) is None
     finally:
         run_cell(ops_cell)  # ACTION = 停止应用
         sys.modules.pop("cw_station", None)
