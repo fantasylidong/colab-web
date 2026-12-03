@@ -201,6 +201,37 @@ async def _port_accepts_connections(port: int) -> bool:
     return True
 
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_PYTHON_ERROR_RE = re.compile(r"^([A-Za-z_][\w.]*(?:Error|Exception|Interrupt|Exit))\b:?\s*(.*)$")
+
+
+def _raise_if_cell_failed(notebook_path: Path, lines: List[str]) -> None:
+    """`colab exec` exits 0 even when a notebook cell raised. Every patched cell prints a completion
+    event as its last statement, so fewer events than cells means one of them failed."""
+    try:
+        meta = json.loads(notebook_path.read_text(encoding="utf-8")).get("metadata", {})
+        expected = int((meta.get("colab_web") or {}).get("expected_cell_reports") or 0)
+    except (OSError, ValueError, TypeError):
+        return
+    if expected <= 0:
+        return
+    completed = sum(1 for line in lines if '"event": "cell_ok"' in line and "@@COLAB_WEB_EVENT:" in line)
+    if completed >= expected:
+        return
+
+    reason = ""
+    for raw in reversed(lines):
+        text = _ANSI_ESCAPE_RE.sub("", raw).strip()
+        match = _PYTHON_ERROR_RE.match(text)
+        if match:
+            reason = f"{match.group(1)}: {match.group(2)}".rstrip(": ")
+            break
+    raise RuntimeError(
+        f"Notebook cell {completed + 1} of {expected} did not finish"
+        + (f": {reason[:500]}" if reason else " (see the log above for the error).")
+    )
+
+
 _TRACEBACK_FRAME_CHARS = "│╭╰─❱┃┏┗━"
 # Messages after which the kernel connection is gone and the command cannot make progress.
 _FATAL_CLI_MARKERS = ("Connection was lost.", "before the code finished.")
@@ -505,6 +536,8 @@ class RealColabCLIProvider(BaseColabProvider):
                     await asyncio.sleep(5)
                     continue
                 raise RuntimeError(f"colab exec failed (exit {rc}): {_summarize_cli_failure(lines)}")
+
+            _raise_if_cell_failed(notebook_path, lines)
 
             if cf_tunnel_token and cf_mode == "direct_tunnel":
                 combined = "\n".join(lines).lower()

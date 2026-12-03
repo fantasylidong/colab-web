@@ -73,11 +73,25 @@ def split_list(raw):
 # ---------------------------------------------------------------- processes
 
 
+# Set by the notebook kernel for itself. A separate program (often in its own virtualenv) that
+# inherits them breaks: MPLBACKEND names the kernel's inline backend, which matplotlib elsewhere
+# rejects at import time.
+_KERNEL_ONLY_ENV = ("MPLBACKEND",)
+
+
+def child_env(env=None):
+    """Environment for a child process: the given one (or ours) without kernel-only variables."""
+    cleaned = dict(os.environ if env is None else env)
+    for name in _KERNEL_ONLY_ENV:
+        cleaned.pop(name, None)
+    return cleaned
+
+
 def run(cmd, env=None, cwd=None, check=True):
     """Run a command, streaming its output; raises on failure when check=True."""
     shown = cmd if isinstance(cmd, str) else " ".join(shlex.quote(str(c)) for c in cmd)
     print("▶", shown, flush=True)
-    return subprocess.run(cmd, shell=isinstance(cmd, str), env=env, cwd=cwd, check=check)
+    return subprocess.run(cmd, shell=isinstance(cmd, str), env=child_env(env), cwd=cwd, check=check)
 
 
 def start_background(cmd, log_path, env=None, cwd=None):
@@ -90,7 +104,7 @@ def start_background(cmd, log_path, env=None, cwd=None):
         shell=isinstance(cmd, str),
         stdout=log_fp,
         stderr=subprocess.STDOUT,
-        env=env,
+        env=child_env(env),
         cwd=cwd,
         start_new_session=True,
     )

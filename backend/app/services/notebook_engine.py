@@ -565,6 +565,7 @@ class NotebookEngine:
             }
         )
 
+        expected_cell_reports = 0
         for idx in chosen_indices:
             cell = copy.deepcopy(orig_cells[idx])
             if cell.get("cell_type") == "code":
@@ -612,12 +613,20 @@ class NotebookEngine:
                         continue
 
                     updated_lines.append(raw_line)
+                # `colab exec` exits 0 even when a cell raised, so each cell announces that it ran to
+                # its end; a missing announcement is how a failed cell is detected.
+                if not "".join(updated_lines).lstrip().startswith("%%"):
+                    expected_cell_reports += 1
+                    if updated_lines and not updated_lines[-1].endswith("\n"):
+                        updated_lines[-1] += "\n"
+                    updated_lines.append(f"colab_web_emit('cell_ok', index={expected_cell_reports})\n")
                 cell["source"] = updated_lines
                 cell["outputs"] = []
                 cell["execution_count"] = None
             new_cells.append(cell)
 
         patched_nb["cells"] = new_cells
+        patched_nb.setdefault("metadata", {})["colab_web"] = {"expected_cell_reports": expected_cell_reports}
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(json.dumps(patched_nb, indent=2, ensure_ascii=False), encoding="utf-8")
         return output_path

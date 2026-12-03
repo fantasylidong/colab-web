@@ -312,8 +312,12 @@ def test_universal_launcher_runs_end_to_end(tmp_path: Path, monkeypatch, test_se
     cells = ["".join(c["source"]) for c in json.loads(patched.read_text(encoding="utf-8"))["cells"]]
     setup_cell, install_cell, start_cell, ops_cell = cells[1:]  # cells[0] is the env-injection cell
 
+    completed_cells = []
+
     def run_cell(source: str) -> None:
-        exec(compile(source, "<notebook-cell>", "exec"), {"__name__": "__main__"})
+        # The env-injection cell normally defines colab_web_emit; stand in for it here.
+        emit = lambda event, **data: completed_cells.append(data.get("index")) if event == "cell_ok" else None
+        exec(compile(source, "<notebook-cell>", "exec"), {"__name__": "__main__", "colab_web_emit": emit})
 
     run_cell(setup_cell)
     import cw_station as cw
@@ -339,6 +343,8 @@ def test_universal_launcher_runs_end_to_end(tmp_path: Path, monkeypatch, test_se
 
     assert cw.http_request(f"http://127.0.0.1:{port}/", headers=cw.auth_headers(api_key))[0] == 0
     assert not cw.pid_alive(state["pids"]["proxy"])
+    # Each cell announced that it ran to its end, in order.
+    assert completed_cells == [1, 2, 3, 4]
 
 
 @pytest.mark.asyncio
@@ -503,3 +509,72 @@ async def test_exec_retries_a_dropped_kernel_connection_and_never_hangs(test_set
 
 async def _noop() -> None:
     return None
+
+
+def test_failed_notebook_cells_are_detected_despite_exit_code_zero(tmp_path, test_settings) -> None:
+    """Observed on Colab: a cell raised (the server crashed on start) while `colab exec` exited 0,
+    so the machine was reported as running with nothing listening."""
+    from app.services.colab_provider import _raise_if_cell_failed
+
+    patched = tmp_path / "patched.ipynb"
+    notebook_engine.build_patched_notebook(
+        "Speaches_Audio_Station", params={}, env_inject={}, output_path=patched, selected_cells=[1, 2, 3]
+    )
+    nb = json.loads(patched.read_text(encoding="utf-8"))
+    assert nb["metadata"]["colab_web"] == {"expected_cell_reports": 3}
+    # The completion event is the last statement of every executed cell (not of the env cell).
+    sources = ["".join(c["source"]) for c in nb["cells"]]
+    assert "cell_ok" not in sources[0]
+    assert [src.rstrip().splitlines()[-1] for src in sources[1:]] == [
+        "colab_web_emit('cell_ok', index=1)",
+        "colab_web_emit('cell_ok', index=2)",
+        "colab_web_emit('cell_ok', index=3)",
+    ]
+    for src in sources:
+        compile(src, "<patched>", "exec")
+
+    def ok(index: int) -> str:
+        return '@@COLAB_WEB_EVENT:{"event": "cell_ok", "data": {"index": %d}}' % index
+
+    _raise_if_cell_failed(patched, [ok(1), "installing...", ok(2), ok(3)])  # all good: no error
+
+    failing_output = [
+        ok(1),
+        ok(2),
+        "  [Speaches] ValueError: Key backend: 'module://x' is not a valid value for backend",
+        "\x1b[0;31mRuntimeError\x1b[0m: Speaches启动失败，详见上方日志",
+        "[colab] Saving notebook with outputs to 'out.ipynb'...",
+    ]
+    with pytest.raises(RuntimeError) as excinfo:
+        _raise_if_cell_failed(patched, failing_output)
+    message = str(excinfo.value)
+    assert message.startswith("Notebook cell 3 of 3 did not finish: RuntimeError: Speaches启动失败")
+    assert "\x1b" not in message
+
+    # Notebooks that were not patched by the engine are left alone.
+    plain = tmp_path / "plain.ipynb"
+    plain.write_text(json.dumps({"cells": [], "metadata": {}}), encoding="utf-8")
+    _raise_if_cell_failed(plain, [])
+    _raise_if_cell_failed(tmp_path / "missing.ipynb", [])
+
+
+def test_station_child_processes_do_not_inherit_kernel_only_settings(tmp_path, monkeypatch) -> None:
+    spec = importlib.util.spec_from_file_location("cw_station_probe", STATION_DIR / "cw_station.py")
+    cw = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cw)
+
+    monkeypatch.setenv("MPLBACKEND", "module://matplotlib_inline.backend_inline")
+    monkeypatch.setenv("CW_UNRELATED_SETTING", "stays")
+    env = cw.child_env()
+    assert "MPLBACKEND" not in env
+    assert env["CW_UNRELATED_SETTING"] == "stays"
+    explicit = cw.child_env({"MPLBACKEND": "x", "A": "1"})
+    assert explicit == {"A": "1"}
+
+    # ...including for programs started through the helpers.
+    out = tmp_path / "env.txt"
+    proc = cw.start_background(
+        [sys.executable, "-c", "import os; print(os.environ.get('MPLBACKEND', 'unset'))"], out
+    )
+    proc.wait(timeout=20)
+    assert out.read_text().strip() == "unset"

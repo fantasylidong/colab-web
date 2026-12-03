@@ -421,7 +421,7 @@ class GatewayService:
             await client.aclose()
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Failed to contact Colab runtime upstream: {exc}",
+                detail=f"Failed to contact Colab runtime upstream: {type(exc).__name__}: {exc}".rstrip(": "),
             ) from exc
         return client, response
 
