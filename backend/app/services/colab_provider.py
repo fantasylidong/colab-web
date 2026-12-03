@@ -153,6 +153,54 @@ class BaseColabProvider(ABC):
         raise NotImplementedError
 
 
+# Colab's SSH endpoint only accepts root; the host name is a label (the CLI bridges the transport).
+_COLAB_SSH_TARGET = "root@colab-runtime"
+_PORT_FORWARD_READY_SECONDS = 60.0
+_ssh_identity_lock = asyncio.Lock()
+
+
+async def _ensure_ssh_identity() -> Path:
+    """A dedicated SSH key for reaching Colab runtimes, created on first use.
+
+    The CLI otherwise looks for ~/.ssh/id_ed25519(.pub), which a fresh server or container does not
+    have, so port forwards (and remote one-shot commands) would fail there.
+    """
+    key_path = get_settings().data_dir / "ssh" / "id_ed25519"
+    async with _ssh_identity_lock:
+        if not key_path.exists() or not key_path.with_name(key_path.name + ".pub").exists():
+            key_path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(key_path.parent, 0o700)
+            except OSError:
+                pass
+            for stale in (key_path, key_path.with_name(key_path.name + ".pub")):
+                stale.unlink(missing_ok=True)
+            proc = await asyncio.create_subprocess_exec(
+                "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "colab-web", "-f", str(key_path),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+            output, _ = await proc.communicate()
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"ssh-keygen failed (is openssh-client installed?): {output.decode(errors='replace')[-300:]}"
+                )
+    return key_path
+
+
+async def _port_accepts_connections(port: int) -> bool:
+    try:
+        _reader, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port), timeout=1.0)
+    except (OSError, asyncio.TimeoutError):
+        return False
+    writer.close()
+    try:
+        await writer.wait_closed()
+    except OSError:
+        pass
+    return True
+
+
 def _exec_timeout_args() -> List[str]:
     """`colab exec` gives up after 30 s without output by default. Installing packages or downloading
     model weights is routinely silent for longer, so the limit is set explicitly (0 = no limit)."""
@@ -410,6 +458,7 @@ class RealColabCLIProvider(BaseColabProvider):
                         f"nohup cloudflared tunnel --no-autoupdate run --token {quoted_token} "
                         ">/tmp/colab_web_cloudflared.log 2>&1 & fi; echo CLOUDFLARED_READY"
                     )
+                    identity = await _ensure_ssh_identity()
                     ssh_cmd = [
                         cli_bin,
                         "--auth=adc",
@@ -418,6 +467,8 @@ class RealColabCLIProvider(BaseColabProvider):
                         "ssh",
                         "-s",
                         session_name,
+                        "--identity",
+                        str(identity),
                         "--",
                         "bash",
                         "-lc",
@@ -486,6 +537,7 @@ class RealColabCLIProvider(BaseColabProvider):
         settings = get_settings()
         local_port = _find_free_port()
         sessions_path = self._sessions_config_path(account)
+        identity = await _ensure_ssh_identity()
 
         tmp_dir = _ephemeral_adc_base_dir() / f"pf_{account.id}_{uuid.uuid4().hex[:10]}"
         tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -494,12 +546,20 @@ class RealColabCLIProvider(BaseColabProvider):
             env = os.environ.copy()
             env["GOOGLE_APPLICATION_CREDENTIALS"] = str(adc_path)
 
+            # The CLI bridges SSH over a WebSocket and tells Colab which public key to trust.
             proxy_cmd = (
                 f'"{settings.colab_cli_bin}" --auth=adc '
-                f'--config "{sessions_path}" ssh --proxy-mode -s {session_name}'
+                f'--config "{sessions_path}" ssh --proxy-mode -s {session_name} '
+                f'--identity "{identity}.pub"'
             )
             ssh_cmd = [
                 "ssh",
+                "-i",
+                str(identity),
+                "-o",
+                "IdentitiesOnly=yes",
+                "-o",
+                "BatchMode=yes",
                 "-o",
                 "StrictHostKeyChecking=no",
                 "-o",
@@ -509,11 +569,13 @@ class RealColabCLIProvider(BaseColabProvider):
                 "-o",
                 "ServerAliveInterval=30",
                 "-o",
+                "ConnectTimeout=30",
+                "-o",
                 f"ProxyCommand={proxy_cmd}",
                 "-N",
                 "-L",
                 f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}",
-                "colab",
+                _COLAB_SSH_TARGET,
             ]
             await on_log(
                 f"[colab-cli] Opening SSH port forward 127.0.0.1:{local_port} -> remote:{remote_port}"
@@ -538,14 +600,25 @@ class RealColabCLIProvider(BaseColabProvider):
         asyncio.create_task(_cleanup_on_exit())
         setattr(proc, "_colab_adc_tmp_dir", tmp_dir)
 
-        await asyncio.sleep(0.5)
-        if proc.returncode is not None:
-            stderr_bytes = await proc.stderr.read() if proc.stderr else b""
-            stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-            raise RuntimeError(
-                f"SSH port forward exited immediately (code {proc.returncode}): {stderr_text}"
-            )
+        # ssh only starts listening once the WebSocket bridge and key exchange are done (several
+        # seconds). Wait for the local port instead of assuming success, so a dead tunnel is an
+        # error here rather than a "running" machine nobody can reach.
+        deadline = asyncio.get_running_loop().time() + _PORT_FORWARD_READY_SECONDS
+        while True:
+            if proc.returncode is not None:
+                stderr_bytes = await proc.stderr.read() if proc.stderr else b""
+                stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
+                raise RuntimeError(
+                    f"SSH port forward exited (code {proc.returncode}): {stderr_text[-600:] or 'no output'}"
+                )
+            if await _port_accepts_connections(local_port):
+                break
+            if asyncio.get_running_loop().time() >= deadline:
+                proc.terminate()
+                raise RuntimeError(
+                    f"SSH port forward did not become ready within {_PORT_FORWARD_READY_SECONDS:.0f}s"
+                )
+            await asyncio.sleep(0.5)
 
         return local_port, proc
 
@@ -556,28 +629,39 @@ class RealColabCLIProvider(BaseColabProvider):
         runtime_id: str = "",
         gpu_type: str = "",
     ) -> RuntimeMetricsResponse:
+        # Colab allows a single SSH connection per runtime and the port forward already holds it,
+        # so metrics are read through the kernel instead of `colab ssh -- nvidia-smi`.
+        code = (
+            "import subprocess\n"
+            "_r = subprocess.run(['nvidia-smi', '--query-gpu=name,memory.used,memory.total,utilization.gpu',"
+            " '--format=csv,noheader,nounits'], capture_output=True, text=True)\n"
+            "print(_r.stdout.strip() or _r.stderr.strip() or 'nvidia-smi returned no output')\n"
+        )
         async with self._isolated_cli_env(account) as (cli_bin, sessions_path, env):
             cmd = [
                 cli_bin,
                 "--auth=adc",
                 "--config",
                 str(sessions_path),
-                "ssh",
+                "exec",
                 "-s",
                 session_name,
-                "--",
-                "nvidia-smi",
-                "--query-gpu=name,memory.used,memory.total,utilization.gpu",
-                "--format=csv,noheader,nounits",
+                "--timeout",
+                "60",
             ]
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
+                stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
                 env=env,
             )
-            stdout_bytes, _ = await proc.communicate()
-            raw = stdout_bytes.decode("utf-8", errors="replace").strip()
+            stdout_bytes, _ = await proc.communicate(code.encode("utf-8"))
+            raw = "\n".join(
+                line
+                for line in stdout_bytes.decode("utf-8", errors="replace").splitlines()
+                if line.strip() and not line.startswith("[colab]")
+            ).strip()
 
             gpu_name = ""
             vram_used: Optional[int] = None
