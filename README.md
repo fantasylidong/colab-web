@@ -50,6 +50,20 @@
 
 ¹ 这三个笔记维护在独立仓库里，不随本仓库分发。把它们所在的目录填进 `EXTRA_NOTEBOOKS_DIRS` 后会一并出现，见[外部笔记目录](#外部笔记目录)。
 
+### 真机验证结果
+
+以下结果来自在 Colab 上逐个实际启动（2026 年 12 月，T4 / CPU），每一项都经网关实际调用：
+
+| 笔记本 | 机型 | 从开机到就绪 | 验证内容 |
+| --- | --- | --- | --- |
+| `Universal_App_Launcher` | CPU | 约 25 秒 | 鉴权代理、反向代理访问、状态动作 |
+| `Infinity_Embedding_Rerank_Station` | T4 | 约 4 分钟 | `bge-m3` 向量（1024 维）、`bge-reranker-v2-m3` 重排，占显存约 8 GB |
+| `Speaches_Audio_Station` | T4 | 约 6 分钟 | 英文、中文合成后再用 Whisper 转写回原句，语音页面生成与保存 |
+| `Ollama_Multimodal_Station` | T4 | 约 3 分钟 | `gemma3:12b` 对话、流式、Anthropic 协议，`nomic-embed-text` 向量，占显存约 11.6 GB |
+| `Xinference_AllInOne_Station` | T4 | 约 4 分钟 | `bge-m3` 向量（1024 维）、状态动作 |
+
+就绪时间主要花在安装依赖和下载模型上。大模型第一次对话时还要载入显存（`gemma3:12b` 约 3 分钟），之后是秒级响应。
+
 ### 平台功能
 
 | 功能 | 说明 | 入口 |
@@ -768,7 +782,8 @@ cd ../backend && python -m pytest
 
 ## 已知限制
 
-- Ollama、Speaches、Infinity、Xinference 四个工作站笔记的安装和启动命令按各项目的官方文档编写，已通过本机流程和模拟测试，但尚未在真实的 Colab GPU 上逐一验证。
+- 工作站笔记都已在真实的 Colab T4 上实跑验证（开机、安装、经网关调用、执行动作、关机），但上游项目更新后安装命令可能失效。默认安装的是各项目最新版，需要稳定时请在笔记参数里固定版本号。
+- Kokoro 的中文音色可用但自然度一般（实测把“很好”听写成“热闹”），对中文音质要求高时建议用 Xinference 部署 IndexTTS2、CosyVoice 等中文语音模型。
 - 编辑器格式工作流的转换依赖那台 ComfyUI 的节点定义。节点包如果用了非标准的自定义控件，转换出的参数可能错位；这时 ComfyUI 会报出具体节点，改用「导出 (API)」的 JSON 导入即可。
 - 页面上的计算单元消耗是按费率表估算的，Google 不提供实时计费接口，以实际账单为准。
 
