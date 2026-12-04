@@ -1146,3 +1146,20 @@ async def proxy_runtime_path(
         token_query=token,
         db=db,
     )
+
+
+# --------------------------------------------------------------------------------------
+# Root alias: every /gateway/v1/* route is also served at /v1/*
+# --------------------------------------------------------------------------------------
+
+v1_router = APIRouter(tags=["gateway"])
+for _route in list(router.routes):
+    _path = getattr(_route, "path", "")
+    if _path.startswith("/gateway/v1/") or _path == "/gateway/v1":
+        v1_router.add_api_route(
+            _path[len("/gateway"):],
+            _route.endpoint,
+            methods=sorted(_route.methods or {"GET"}),
+            response_model=None,
+            name=f"{_route.name}_root",
+        )

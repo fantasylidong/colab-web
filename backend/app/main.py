@@ -96,6 +96,10 @@ def create_app() -> FastAPI:
     app.include_router(runtimes.router)
     app.include_router(conversations.router)
     app.include_router(gateway.router)
+    # The same gateway at the root, so a deployment can be used as `https://host/v1` (what OpenAI
+    # SDKs and most clients assume) and Anthropic clients can use the bare host as their base URL.
+    # Hidden from the schema to keep the API docs to one copy of each route.
+    app.include_router(gateway.v1_router, include_in_schema=False)
     app.include_router(settings_vault.router)
     app.include_router(agent.router)
     app.include_router(mcp_server.router)
@@ -128,6 +132,8 @@ def create_app() -> FastAPI:
             or normalized.startswith("gateway/")
             or normalized == "mcp"
             or normalized.startswith("mcp/")
+            or normalized == "v1"
+            or normalized.startswith("v1/")
         ):
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND, detail="Not found"

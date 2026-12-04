@@ -468,3 +468,39 @@ async def test_request_during_a_slow_boot_gets_a_retryable_503(
         await db_session.execute(select(RuntimeInstance).where(RuntimeInstance.account_id == account["id"]))
     ).scalars().all()
     assert len(runtimes) == 1
+
+
+@pytest.mark.asyncio
+async def test_gateway_is_also_served_at_the_root_v1_path(
+    client: httpx.AsyncClient, admin_headers: Dict[str, str]
+) -> None:
+    """A deployment can be used as `https://host/v1`, the base URL OpenAI clients assume, and Anthropic
+    clients (which append /v1/messages themselves) can use the bare host."""
+    _acc, _conv, key = await _bind_key(client, admin_headers, "Ollama_Multimodal_Station", "acct-root", "gemma3:12b")
+    auth = {"Authorization": f"Bearer {key}"}
+
+    models = await client.get("/v1/models", headers=auth)
+    assert models.status_code == 200 and models.json()["object"] == "list"
+
+    chat = await client.post(
+        "/v1/chat/completions", headers=auth, json={"messages": [{"role": "user", "content": "root path ping"}]}
+    )
+    assert chat.status_code == 200 and "root path ping" in chat.json()["choices"][0]["message"]["content"]
+    assert chat.headers["X-Colab-Account"] == "acct-root"
+
+    messages = await client.post(
+        "/v1/messages",
+        headers={"x-api-key": key, "anthropic-version": "2023-06-01"},
+        json={"model": "default", "max_tokens": 32, "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert messages.status_code == 200 and messages.json()["type"] == "message"
+
+    emb = await client.post("/v1/embeddings", headers=auth, json={"input": "x"})
+    assert emb.status_code == 200
+
+    # Same authentication as the /gateway/v1 copy, and unknown /v1 paths are API 404s, not the SPA.
+    assert (await client.get("/v1/models")).status_code == 401
+    missing = await client.get("/v1/does-not-exist", headers=auth)
+    assert missing.status_code in (404, 405) and "text/html" not in missing.headers.get("content-type", "")
+    # The WebUI still loads at the root.
+    assert (await client.get("/conversations")).status_code == 200
