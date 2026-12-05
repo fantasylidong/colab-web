@@ -185,6 +185,7 @@ async def _save_clip(
     model: str,
     audio: bytes,
     mime_type: str,
+    voice: str = "",
 ) -> SpeechClip:
     mime = (mime_type or "").split(";")[0].strip().lower()
     extension = _MIME_EXTENSIONS.get(mime, req.response_format)
@@ -192,7 +193,7 @@ async def _save_clip(
         conversation_id=conversation.id,
         account_id=conversation.account_id,
         text=req.input,
-        voice=req.voice.strip(),
+        voice=voice or req.voice.strip(),
         model=model,
         mime_type=mime or "application/octet-stream",
         extension=extension,
@@ -267,6 +268,11 @@ async def synthesize_speech(
     }
 
     model = req.model.strip() or ("tts-1" if service_type == "speaches" else "")
+    voice = req.voice.strip()
+    if not voice and service_type == "speaches":
+        # Speaches rejects a request without a voice (422 "Field required"); use the default the
+        # speech page would have preselected.
+        voice = (await get_speech_options(db, conversation)).default_voice or "af_heart"
     payload: Dict[str, Any] = {
         "input": req.input,
         "response_format": req.response_format,
@@ -274,8 +280,8 @@ async def synthesize_speech(
     }
     if model:
         payload["model"] = model
-    if req.voice.strip():
-        payload["voice"] = req.voice.strip()
+    if voice:
+        payload["voice"] = voice
 
     if gateway_service.is_mock() or not gateway_service.resolve_upstream_url(runtime):
         audio, mime_type = mock_wav(req.input), "audio/wav"
@@ -313,6 +319,6 @@ async def synthesize_speech(
         if not audio:
             raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="语音服务返回了空的音频")
 
-    clip = await _save_clip(db, conversation, req, model, audio, mime_type)
+    clip = await _save_clip(db, conversation, req, model, audio, mime_type, voice)
     headers["X-Speech-Clip-Id"] = clip.id
     return Response(content=audio, media_type=mime_type, headers=headers)

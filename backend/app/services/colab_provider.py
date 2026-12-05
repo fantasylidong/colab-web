@@ -280,6 +280,17 @@ _ABORTED_EXIT_CODE = -9
 _EXEC_CONNECTION_RETRIES = 2
 
 
+def _is_capacity_refusal(cli_output_lower: str) -> bool:
+    """Colab declined to allocate the requested machine shape (as opposed to a usage/auth error).
+
+    CLI 0.7.x printed "shape=hm ... Service Unavailable"; 0.8.x prints
+    "Backend returned HTTP 503 while allocating <GPU>".
+    """
+    return ("shape=hm" in cli_output_lower and "service unavailable" in cli_output_lower) or (
+        "http 503" in cli_output_lower and "allocating" in cli_output_lower
+    )
+
+
 def _summarize_cli_failure(lines: List[str]) -> str:
     """The reason a CLI call failed, without the boxed traceback the CLI prints around it."""
     meaningful = [
@@ -453,7 +464,7 @@ class RealColabCLIProvider(BaseColabProvider):
                         "[colab-cli] CLI version does not support --high-mem; retrying without --high-mem..."
                     )
                     rc, lines = await self._run_streaming(base_cmd, env, on_log)
-                elif "shape=hm" in combined and "service unavailable" in combined:
+                elif _is_capacity_refusal(combined):
                     # The high-RAM shape of this accelerator is not on offer right now (or for this
                     # plan); the standard shape often is, and a machine beats no machine.
                     await on_log(
@@ -723,11 +734,13 @@ class RealColabCLIProvider(BaseColabProvider):
             env = os.environ.copy()
             env["GOOGLE_APPLICATION_CREDENTIALS"] = str(adc_path)
 
-            # The CLI bridges SSH over a WebSocket and tells Colab which public key to trust.
+            # The CLI bridges SSH over a WebSocket and tells Colab which public key to trust. It
+            # derives that key with `ssh-keygen -y -f <identity>`, so --identity must name the
+            # private key (passing the .pub file makes ssh-keygen exit 255).
             proxy_cmd = (
                 f'"{settings.colab_cli_bin}" --auth=adc '
                 f'--config "{sessions_path}" ssh --proxy-mode -s {session_name} '
-                f'--identity "{identity}.pub"'
+                f'--identity "{identity}"'
             )
             ssh_cmd = [
                 "ssh",
@@ -810,9 +823,12 @@ class RealColabCLIProvider(BaseColabProvider):
         # so metrics are read through the kernel instead of `colab ssh -- nvidia-smi`.
         code = (
             "import subprocess\n"
-            "_r = subprocess.run(['nvidia-smi', '--query-gpu=name,memory.used,memory.total,utilization.gpu',"
+            "try:\n"
+            "    _r = subprocess.run(['nvidia-smi', '--query-gpu=name,memory.used,memory.total,utilization.gpu',"
             " '--format=csv,noheader,nounits'], capture_output=True, text=True)\n"
-            "print(_r.stdout.strip() or _r.stderr.strip() or 'nvidia-smi returned no output')\n"
+            "    print('CW_GPU|' + (_r.stdout.strip() or _r.stderr.strip() or 'nvidia-smi returned no output'))\n"
+            "except FileNotFoundError:\n"
+            "    print('CW_GPU|NO_GPU')\n"
         )
         async with self._isolated_cli_env(account) as (cli_bin, sessions_path, env):
             cmd = [
@@ -834,11 +850,17 @@ class RealColabCLIProvider(BaseColabProvider):
                 env=env,
             )
             stdout_bytes, _ = await proc.communicate(code.encode("utf-8"))
-            raw = "\n".join(
-                line
-                for line in stdout_bytes.decode("utf-8", errors="replace").splitlines()
-                if line.strip() and not line.startswith("[colab]")
-            ).strip()
+            # Only the line the probe printed counts; anything else is CLI chatter or a traceback.
+            raw = next(
+                (
+                    line.split("CW_GPU|", 1)[1].strip()
+                    for line in stdout_bytes.decode("utf-8", errors="replace").splitlines()
+                    if line.startswith("CW_GPU|")
+                ),
+                "",
+            )
+            if raw == "NO_GPU":
+                return RuntimeMetricsResponse(runtime_id=runtime_id, gpu_name="", raw_output="No GPU on this runtime")
 
             gpu_name = ""
             vram_used: Optional[int] = None

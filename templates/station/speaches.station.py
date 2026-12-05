@@ -74,6 +74,7 @@ ENABLE_PUBLIC_TUNNEL = True #@param {type:"boolean"}
 WAIT_TIMEOUT_MINUTES = 20 #@param {type:"integer"}
 
 # @@BOOTSTRAP
+import json
 import os
 import urllib.parse
 
@@ -81,6 +82,20 @@ install = cw.read_state("speaches_install")
 if not install.get("repo_dir"):
     raise RuntimeError("❌ 请先运行第 2️⃣ 步安装 Speaches。")
 repo_dir, venv = install["repo_dir"], install["venv"]
+
+# OpenAI SDKs send "whisper-1" / "tts-1". Speaches maps them through model_aliases.json, which ships
+# pointing at faster-whisper-large-v3; with any other STT_MODEL that alias names a model that was never
+# downloaded (404 "not installed locally"). Point the aliases at the models chosen here.
+aliases_path = cw.Path(repo_dir) / "model_aliases.json"
+try:
+    aliases = json.loads(aliases_path.read_text(encoding="utf-8"))
+except (OSError, ValueError):
+    aliases = {}
+if STT_MODEL.strip():
+    aliases["whisper-1"] = STT_MODEL.strip()
+if TTS_MODEL.strip():
+    aliases["tts-1"] = aliases["tts-1-hd"] = TTS_MODEL.strip()
+aliases_path.write_text(json.dumps(aliases, ensure_ascii=False, indent=2), encoding="utf-8")
 
 api_key = cw.resolve_api_key(API_KEY, "speaches")
 for old_pid in (cw.read_state("speaches").get("pids") or {}).values():

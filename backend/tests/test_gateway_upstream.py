@@ -523,9 +523,11 @@ async def test_real_upstream_speech_page_options_and_synthesis(
     }
     assert sent["authorization"] == f"Bearer {runtime.service_api_key}"
 
-    # A blank model falls back to the station's alias instead of the WebUI's "default" label.
+    # A blank model falls back to the station's alias instead of the WebUI's "default" label, and a
+    # blank voice to the page's default (seen on Speaches: no voice -> 422 "Field required").
     await client.post(base, headers=admin_headers, json={"input": "hi"})
     assert upstream.last("/v1/audio/speech")["json"]["model"] == "tts-1"
+    assert upstream.last("/v1/audio/speech")["json"]["voice"] == "zf_xiaoxiao"
 
     # The server's own explanation reaches the page...
     bad_voice = await client.post(base, headers=admin_headers, json={"input": "hi", "voice": "no_such_voice"})
@@ -588,6 +590,20 @@ async def test_default_alias_skips_embedding_models_listed_first(
             json={"model": "nomic-embed-text:latest", "messages": [{"role": "user", "content": "hi"}]},
         )
         assert upstream.last("/v1/chat/completions")["json"]["model"] == "nomic-embed-text:latest"
+
+        # Seen on Ollama: /v1/responses ("model is required") and /v1/completions ("model ''
+        # not found") reject a missing model, so "default" must resolve there too.
+        for path, body in (
+            ("/v1/responses", {"model": "default", "input": "hi"}),
+            ("/v1/completions", {"model": "default", "prompt": "hi"}),
+        ):
+            await client.post(path, headers={"Authorization": f"Bearer {key}"}, json=body)
+            assert upstream.last(path)["json"]["model"] == "gemma3:12b", path
+        # Model-specific endpoints keep leaving "default" to the upstream.
+        await client.post(
+            "/v1/embeddings", headers={"Authorization": f"Bearer {key}"}, json={"model": "default", "input": "x"}
+        )
+        assert "model" not in upstream.last("/v1/embeddings")["json"]
     finally:
         gateway_service._model_cache.pop(runtime.id, None)
 

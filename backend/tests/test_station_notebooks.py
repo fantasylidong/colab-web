@@ -436,6 +436,22 @@ async def test_high_ram_shape_falls_back_and_cli_errors_are_readable(test_settin
     # The high-RAM attempt fails fast; the fallback keeps the CLI's normal retry behaviour.
     assert envs[0].get("COLAB_CLI_ASSIGN_RETRIES") == "0" and "COLAB_CLI_ASSIGN_RETRIES" not in envs[1]
 
+    # CLI 0.8.x words the same refusal differently; it must still fall back.
+    cli_08_refusal = [
+        "[colab] Creating session 's'...",
+        "[colab] Backend returned HTTP 503 while allocating T4. If this is a newly entitled or first-time "
+        "Colab account, open https://colab.research.google.com/ once in a browser to accept the Colab Terms",
+    ]
+    commands.clear()
+
+    async def fake_run_08(cmd, env, _on_log, idle_timeout=None):
+        commands.append(list(cmd))
+        return (1, cli_08_refusal) if "--high-mem" in cmd else (0, ["[colab] Session READY."])
+
+    monkeypatch.setattr(provider, "_run_streaming", fake_run_08)
+    await provider.create_session(account=account, session_name="s", gpu_type="T4", high_mem=True, on_log=on_log)
+    assert len(commands) == 2 and "--high-mem" not in commands[1]
+
     # A genuine failure still surfaces, with the readable reason.
     async def always_fail(cmd, _env, _on_log, idle_timeout=None):
         return 1, [line.replace("&shape=hm", "") for line in traceback_lines]

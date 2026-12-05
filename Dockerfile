@@ -51,12 +51,14 @@ RUN apt-get update && \
 
 WORKDIR /app
 
-# Install Python backend dependencies and google-colab-cli
+# Install Python backend dependencies and google-colab-cli. The CLI is pinned: 0.7.x could not open
+# SSH port forwards (Colab answered 403) and lacked `colab ssh -- CMD`; bump deliberately and re-run
+# the real-Colab checks in the README.
 # Note: If a newer unreleased google-colab-cli feature is required, replace the PyPI install with:
 #   pip install --no-cache-dir git+https://github.com/googlecolab/google-colab-cli.git@main
 COPY backend/requirements.txt /app/backend/requirements.txt
 RUN pip install --no-cache-dir -r /app/backend/requirements.txt && \
-    pip install --no-cache-dir google-colab-cli
+    pip install --no-cache-dir google-colab-cli==0.8.1
 
 # Copy backend application, templates, sample notebooks, and built frontend assets
 COPY backend/app /app/backend/app

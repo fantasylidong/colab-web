@@ -906,13 +906,21 @@ class GatewayService:
                 ) from exc
             if isinstance(parsed, dict):
                 requested = str(parsed.get("model") or "").strip()
-                if requested in ("", "default"):
+                if requested in ("", "default") or (
+                    conversation is not None and requested == conversation.notebook_id
+                ):
+                    # Same alias resolution as chat: many servers (Ollama's /v1/responses and
+                    # /v1/completions among them) reject a missing model instead of applying a
+                    # default. Path-specific models (embedders, speech, rerankers) are resolved
+                    # from the conversation label only, or left to the upstream.
                     label = (conversation.model_name if conversation else "") or ""
                     if label == "default":  # the WebUI's placeholder label is not a model name
                         label = ""
                     if label:
                         parsed["model"] = label
-                    elif requested == "default":
+                    elif any(p.endswith(("/responses", "/completions")) for p in candidate_paths):
+                        parsed["model"] = await self.resolve_model(runtime, conversation, requested)
+                    else:
                         # Let the upstream apply its own default model.
                         parsed.pop("model", None)
                 out_body = json.dumps(parsed, ensure_ascii=False).encode("utf-8")

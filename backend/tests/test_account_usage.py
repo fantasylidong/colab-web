@@ -189,3 +189,37 @@ async def test_usage_stops_and_reaps_cli_before_cleaning_credentials(
             await task
     assert reaped.is_set()
     assert not list(usage_temp_dir.iterdir())
+
+
+class _ProbeProcess:
+    def __init__(self, stdout):
+        self._stdout = stdout
+        self.returncode = 0
+
+    async def communicate(self, _input=None):
+        return self._stdout, None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stdout, expected",
+    [
+        (b"[colab] chatter\nCW_GPU|Tesla T4, 1200, 15360, 37\n", ("Tesla T4", 1200, 15360, 37)),
+        (b"CW_GPU|NO_GPU\n", ("", None, None, None)),
+        # A traceback must never be parsed as a GPU row (regression: CPU runtimes have no nvidia-smi).
+        (b"\x1b[0;32m----> 2 _r = subprocess.run([\x1b[0m, 'a', 'b', 'c'\nFileNotFoundError\n", ("", None, None, None)),
+    ],
+)
+async def test_gpu_metrics_only_trust_the_probe_line(stdout, expected, monkeypatch, usage_temp_dir):
+    account = ColabAccount(
+        id="metrics-test", name="metrics", encrypted_credentials=encrypt_secret(json.dumps({
+            "client_id": "fixture-client", "client_secret": "fixture-secret", "refresh_token": "fixture-token",
+        })),
+    )
+
+    async def spawn(*args, **kwargs):
+        return _ProbeProcess(stdout)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    m = await colab_provider.RealColabCLIProvider().probe_gpu_metrics(account, "s", runtime_id="r")
+    assert (m.gpu_name, m.vram_used_mb, m.vram_total_mb, m.gpu_util_pct) == expected
