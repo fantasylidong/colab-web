@@ -85,6 +85,12 @@ class AccountResponse(BaseModel):
     created_at: datetime
 
 
+class AccountUsageResponse(BaseModel):
+    balance_cu: float
+    usage_rate_cu_per_hour: Optional[float] = None
+    checked_at: datetime
+
+
 # ---------- Notebooks & Presets ----------
 class NotebookParamField(BaseModel):
     name: str

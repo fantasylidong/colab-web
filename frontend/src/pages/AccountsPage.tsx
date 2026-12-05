@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   CheckCircle2,
   ExternalLink,
@@ -14,8 +14,8 @@ import {
   Users,
 } from 'lucide-react';
 import { api } from '../lib/api';
-import { formatCu, formatRelativeTime, TIER_META, TIER_OPTIONS } from '../lib/format';
-import type { AccountResponse, OAuthStartResponse } from '../types/api';
+import { formatCu, formatDateTime, formatRelativeTime, TIER_META, TIER_OPTIONS } from '../lib/format';
+import type { AccountResponse, AccountUsageResponse, OAuthStartResponse } from '../types/api';
 import { CopyButton } from '../components/CopyButton';
 import { Modal } from '../components/Modal';
 import { StatusBadge } from '../components/StatusBadge';
@@ -28,6 +28,86 @@ interface AccountsPageProps {
 }
 
 type AddTab = 'oauth' | 'adc';
+
+function AccountUsagePanel({ account, isMock }: { account: AccountResponse; isMock: boolean }) {
+  const [usage, setUsage] = useState<AccountUsageResponse | null>(null);
+  const [error, setError] = useState('');
+  const [loading, setLoading] = useState(false);
+  const pending = useRef(false);
+  const action = loading ? '查询中…' : usage ? '刷新余额' : '查询余额';
+
+  const refresh = async () => {
+    if (pending.current || isMock) return;
+    pending.current = true;
+    setLoading(true);
+    try {
+      setUsage(await api.getAccountUsage(account.id));
+      setError('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '暂时无法查询，请稍后重试。');
+    } finally {
+      pending.current = false;
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="mt-3 rounded-xl border border-hairline bg-panel/70 p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h5 className="text-xs font-medium text-slate-300">Google Colab 付费 CU</h5>
+        {!isMock && (
+          <button
+            type="button"
+            aria-disabled={loading}
+            onClick={() => void refresh()}
+            className="btn-secondary min-h-7 px-2 py-1 text-xs aria-disabled:opacity-60"
+          >
+            {loading ? (
+              <Loader2 aria-hidden="true" className="h-3.5 w-3.5 motion-safe:animate-spin" />
+            ) : (
+              <RefreshCw aria-hidden="true" className="h-3.5 w-3.5" />
+            )}
+            {action}<span className="sr-only">：{account.name}</span>
+          </button>
+        )}
+      </div>
+      <div role="status" className="mt-2 space-y-1 text-xs">
+        {isMock ? (
+          <p className="text-slate-400">模拟模式不读取 Google 余额。</p>
+        ) : (
+          <>
+            {usage && (
+              <>
+                <dl className="flex flex-wrap gap-x-5 gap-y-1">
+                  <div className="flex items-baseline gap-2">
+                    <dt className="text-slate-400">{error ? '上次余额（旧数据）' : '剩余余额'}</dt>
+                    <dd className="font-mono text-slate-100">{usage.balance_cu.toFixed(2)} CU</dd>
+                  </div>
+                  <div className="flex items-baseline gap-2">
+                    <dt className="text-slate-400">消耗速率</dt>
+                    <dd className="font-mono text-slate-100">
+                      {usage.usage_rate_cu_per_hour === null
+                        ? '未报告'
+                        : `${usage.usage_rate_cu_per_hour.toFixed(2)} CU/h`}
+                    </dd>
+                  </div>
+                </dl>
+                <p className="text-slate-400">
+                  查询时间：<time dateTime={usage.checked_at}>{formatDateTime(usage.checked_at)}</time>
+                </p>
+              </>
+            )}
+            {error ? (
+              <p className="text-amber-300">{usage ? '刷新失败' : '余额暂不可用'}：{error}</p>
+            ) : !usage && (
+              <p className="text-slate-400">未查询</p>
+            )}
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
 
 export const AccountsPage: React.FC<AccountsPageProps> = ({
   accounts,
@@ -351,10 +431,12 @@ export const AccountsPage: React.FC<AccountsPageProps> = ({
                     <StatusBadge status={acc.status} />
                   </div>
 
+                  <AccountUsagePanel account={acc} isMock={isMock} />
+
                   {/* CU Budget Bar */}
-                  <div className="mt-4 rounded-xl border border-hairline bg-panel/70 p-3">
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="text-slate-400">月度 CU 配额估算</span>
+                  <div className="mt-3 rounded-xl border border-hairline bg-panel/70 p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-x-2 text-xs">
+                      <span className="text-slate-400">本地估算用量 / 手填预算</span>
                       <span className="font-mono font-medium text-slate-100">
                         {formatCu(acc.estimated_cu_used)} / {formatCu(acc.monthly_cu_budget)} CU
                         <span className="ml-1.5 text-slate-500">({pct.toFixed(0)}%)</span>

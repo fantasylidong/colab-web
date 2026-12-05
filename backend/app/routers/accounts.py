@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, List
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -14,11 +14,13 @@ from ..schemas import (
     AccountImportADCRequest,
     AccountResponse,
     AccountUpdateRequest,
+    AccountUsageResponse,
     OAuthCompleteRequest,
     OAuthStartRequest,
     OAuthStartResponse,
 )
 from ..security import encrypt_secret
+from ..services.colab_provider import ColabUsageError, get_colab_provider
 from ..services.oauth_service import oauth_service
 
 router = APIRouter(prefix="/api/accounts", tags=["accounts"])
@@ -211,6 +213,35 @@ async def update_account(
     await db.refresh(account)
     active_count = await _active_runtime_count(db, account.id)
     return _build_account_response(account, active_count)
+
+
+@router.get("/{account_id}/usage", response_model=AccountUsageResponse)
+async def get_account_usage(
+    account_id: str,
+    response: Response,
+    _: AdminUser = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> AccountUsageResponse:
+    account = await db.get(ColabAccount, account_id)
+    if account is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Account not found")
+
+    headers = {"Cache-Control": "no-store"}
+    try:
+        usage = await get_colab_provider().get_account_usage(account)
+    except ColabUsageError as exc:
+        code, message = {
+            "credentials": (422, "此账户的授权凭证不可用，请检查凭证或重新授权。"),
+            "unavailable": (503, "服务器无法运行 Colab CLI 额度查询。"),
+            "timeout": (504, "查询 Google Colab 额度超时，请稍后重试。"),
+            "upstream": (502, "未能读取 Google Colab 额度，请验证账户凭证后重试。"),
+        }[exc.reason]
+        raise HTTPException(status_code=code, detail=message, headers=headers) from None
+
+    if usage is None:
+        raise HTTPException(status_code=503, detail="模拟模式无法查询 Google Colab 额度。", headers=headers)
+    response.headers.update(headers)
+    return usage
 
 
 @router.post("/{account_id}/verify")

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import re
 import shlex
@@ -11,11 +12,11 @@ import uuid
 from abc import ABC, abstractmethod
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Literal, Optional, Tuple
 
 from ..config import get_settings
-from ..models import ColabAccount
-from ..schemas import RuntimeMetricsResponse
+from ..models import ColabAccount, utcnow
+from ..schemas import AccountUsageResponse, RuntimeMetricsResponse
 from .oauth_service import oauth_service
 
 LogCallback = Callable[[str], Awaitable[None]]
@@ -23,6 +24,41 @@ AuthUrlCallback = Callable[[str], Awaitable[None]]
 WaitForCodeCallback = Callable[[], Awaitable[str]]
 
 GOOGLE_AUTH_URL_RE = re.compile(r"(https://accounts\.google\.com/[^\s\"'<>]+)")
+_USAGE_TIMEOUT_SECONDS = 15.0
+_USAGE_NUMBER = r"([+-]?[0-9]+(?:\.[0-9]+)?)"
+_USAGE_BALANCE = re.compile(rf"Current balance:\s*{_USAGE_NUMBER}\s+compute units")
+_USAGE_RATE = re.compile(rf"Usage rate:\s*{_USAGE_NUMBER}\s*/hr")
+_ANSI_STYLE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+class ColabUsageError(RuntimeError):
+    """Safe, coarse failure reason for an account usage query."""
+
+    def __init__(self, reason: Literal["credentials", "unavailable", "timeout", "upstream"]) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _parse_colab_usage(stdout: bytes) -> AccountUsageResponse:
+    # `colab usage` only offers a human-readable report (no JSON mode in 0.7.5).
+    lines = _ANSI_STYLE.sub("", stdout.decode("utf-8", errors="replace")).splitlines()
+
+    def number(pattern: re.Pattern[str]) -> Optional[float]:
+        for line in lines:
+            match = pattern.fullmatch(line.strip())
+            if match:
+                value = float(match[1])
+                return value if math.isfinite(value) else None
+        return None
+
+    balance = number(_USAGE_BALANCE)
+    if balance is None:
+        raise ColabUsageError("upstream")
+    return AccountUsageResponse(
+        balance_cu=balance,
+        usage_rate_cu_per_hour=number(_USAGE_RATE),
+        checked_at=utcnow(),
+    )
 
 
 def _find_free_port() -> int:
@@ -78,6 +114,10 @@ def _ephemeral_adc_base_dir() -> Path:
 
 class BaseColabProvider(ABC):
     """Abstract interface for executing Colab sessions (real CLI or local mock)."""
+
+    async def get_account_usage(self, account: ColabAccount) -> Optional[AccountUsageResponse]:
+        """Return None when this provider cannot query a real balance."""
+        return None
 
     @abstractmethod
     async def create_session(
@@ -268,20 +308,53 @@ class RealColabCLIProvider(BaseColabProvider):
 
     @asynccontextmanager
     async def _isolated_cli_env(
-        self, account: ColabAccount
+        self, account: ColabAccount, *, temporary_config: bool = False
     ) -> AsyncIterator[Tuple[str, Path, Dict[str, str]]]:
         settings = get_settings()
         tmp_dir = _ephemeral_adc_base_dir() / f"adc_{account.id}_{uuid.uuid4().hex[:10]}"
-        tmp_dir.mkdir(parents=True, exist_ok=True)
+        tmp_dir.mkdir(mode=0o700)
         try:
             adc_path = oauth_service.materialize_adc_file(account, tmp_dir)
-            sessions_path = self._sessions_config_path(account)
+            sessions_path = tmp_dir / "sessions.json" if temporary_config else self._sessions_config_path(account)
             env = os.environ.copy()
             env["GOOGLE_APPLICATION_CREDENTIALS"] = str(adc_path)
             env["PYTHONUNBUFFERED"] = "1"
             yield settings.colab_cli_bin, sessions_path, env
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    async def get_account_usage(self, account: ColabAccount) -> AccountUsageResponse:
+        try:
+            async with self._isolated_cli_env(account, temporary_config=True) as (cli_bin, config, env):
+                env["NO_COLOR"] = "1"
+                proc = await asyncio.create_subprocess_exec(
+                    cli_bin, "--auth=adc", "--config", str(config), "usage",
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                    env=env,
+                )
+                # Drain stdout even on timeout before removing the credential directory.
+                read = asyncio.create_task(proc.communicate())
+                try:
+                    stdout, _ = await asyncio.wait_for(asyncio.shield(read), _USAGE_TIMEOUT_SECONDS)
+                except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+                    if proc.returncode is None:
+                        try:
+                            proc.kill()
+                        except ProcessLookupError:
+                            pass
+                    await read
+                    if isinstance(exc, asyncio.CancelledError):
+                        raise
+                    raise ColabUsageError("timeout") from None
+                if proc.returncode != 0:
+                    raise ColabUsageError("upstream")
+                return _parse_colab_usage(stdout)
+        except ValueError:
+            raise ColabUsageError("credentials") from None
+        except OSError:
+            raise ColabUsageError("unavailable") from None
 
     async def _run_streaming(
         self,

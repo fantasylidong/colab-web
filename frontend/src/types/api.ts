@@ -103,6 +103,12 @@ export interface AccountResponse {
   created_at: string;
 }
 
+export interface AccountUsageResponse {
+  balance_cu: number;
+  usage_rate_cu_per_hour: number | null;
+  checked_at: string;
+}
+
 export interface AccountVerifyResponse {
   ok?: boolean;
   valid?: boolean;

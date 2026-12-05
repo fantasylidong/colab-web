@@ -2,6 +2,7 @@ import type {
   AccountImportADCRequest,
   AccountResponse,
   AccountUpdateRequest,
+  AccountUsageResponse,
   AccountVerifyResponse,
   AdminLoginRequest,
   AdminSetupRequest,
@@ -284,6 +285,8 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(data),
     }),
+  getAccountUsage: (id: string) =>
+    request<AccountUsageResponse>(`/api/accounts/${encodeURIComponent(id)}/usage`, { cache: 'no-store' }),
   verifyAccount: (id: string) =>
     request<AccountVerifyResponse>(`/api/accounts/${encodeURIComponent(id)}/verify`, {
       method: 'POST',
