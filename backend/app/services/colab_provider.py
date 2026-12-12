@@ -127,6 +127,7 @@ class BaseColabProvider(ABC):
         gpu_type: str,
         high_mem: bool,
         on_log: LogCallback,
+        fail_fast: bool = False,
     ) -> None:
         raise NotImplementedError
 
@@ -291,6 +292,25 @@ def _is_capacity_refusal(cli_output_lower: str) -> bool:
     )
 
 
+# Accelerators Colab offers in one machine shape only, so --high-mem is never sent for them.
+# G4 / H100: asking for the high-RAM shape is answered with HTTP 400 before any allocation is
+# attempted (checked against /tun/m/assign for an account whose ccu-info lists both as eligible).
+# L4: the CLI drops the flag itself, so sending it only made the "standard shape" retry repeat the
+# very same request.
+_SINGLE_SHAPE_GPUS = frozenset({"G4", "H100", "L4"})
+
+
+def _is_shape_rejection(cli_output_lower: str) -> bool:
+    """Colab answered HTTP 400 to an allocation request that asked for the high-RAM shape.
+
+    The CLI words every 400 as "Backend rejected accelerator ... You may not have quota or
+    entitlement", but that is a guess: G4 and H100 answer 400 to ``--high-mem`` on an account that
+    is entitled to them, and accept the same request without it (seen on a Pro+ account: 400 within
+    two seconds with the flag, a normal allocation attempt without).
+    """
+    return "backend rejected accelerator" in cli_output_lower
+
+
 def _summarize_cli_failure(lines: List[str]) -> str:
     """The reason a CLI call failed, without the boxed traceback the CLI prints around it."""
     meaningful = [
@@ -425,6 +445,7 @@ class RealColabCLIProvider(BaseColabProvider):
         gpu_type: str,
         high_mem: bool,
         on_log: LogCallback,
+        fail_fast: bool = False,
     ) -> None:
         async with self._isolated_cli_env(account) as (cli_bin, sessions_path, env):
             base_cmd = [
@@ -439,8 +460,15 @@ class RealColabCLIProvider(BaseColabProvider):
             # A CPU runtime is requested by omitting --gpu; the CLI only accepts accelerator names.
             if (gpu_type or "").strip().upper() not in ("", "CPU", "NONE"):
                 base_cmd += ["--gpu", gpu_type]
+            if fail_fast:
+                # The caller polls its GPU candidates itself: one refusal should move it on to the
+                # next candidate at once, not after the CLI's own minutes of retries.
+                env = {**env, "COLAB_CLI_ASSIGN_RETRIES": "0"}
             cmd = list(base_cmd)
             first_env = env
+            if high_mem and (gpu_type or "").strip().upper() in _SINGLE_SHAPE_GPUS:
+                await on_log(f"[colab-cli] {gpu_type} comes in a single machine shape; not requesting high-RAM.")
+                high_mem = False
             if high_mem:
                 cmd.append("--high-mem")
                 # The CLI retries a 503 for minutes; the high-RAM attempt should fail fast because
@@ -469,6 +497,14 @@ class RealColabCLIProvider(BaseColabProvider):
                     # plan); the standard shape often is, and a machine beats no machine.
                     await on_log(
                         f"[colab-cli] High-RAM shape of {gpu_type} is unavailable; retrying with the standard shape..."
+                    )
+                    rc, lines = await self._run_streaming(base_cmd, env, on_log)
+                elif _is_shape_rejection(combined):
+                    # Not necessarily a missing entitlement: some accelerators simply have no
+                    # high-RAM shape to ask for. Only a refusal of the plain request is final.
+                    await on_log(
+                        f"[colab-cli] Colab refused the high-RAM shape of {gpu_type} (HTTP 400); "
+                        "retrying with the standard shape..."
                     )
                     rc, lines = await self._run_streaming(base_cmd, env, on_log)
 
@@ -947,6 +983,7 @@ class MockColabProvider(BaseColabProvider):
         gpu_type: str,
         high_mem: bool,
         on_log: LogCallback,
+        fail_fast: bool = False,
     ) -> None:
         gpu_name, vram_total, vram_used, gpu_util = self._gpu_info(gpu_type)
         self._session_registry[session_name] = {

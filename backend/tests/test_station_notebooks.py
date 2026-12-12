@@ -452,6 +452,65 @@ async def test_high_ram_shape_falls_back_and_cli_errors_are_readable(test_settin
     await provider.create_session(account=account, session_name="s", gpu_type="T4", high_mem=True, on_log=on_log)
     assert len(commands) == 2 and "--high-mem" not in commands[1]
 
+    # While the scheduler is polling for a free GPU, every attempt fails fast (no CLI-side retries).
+    envs.clear()
+
+    async def fake_run_envs(cmd, env, _on_log, idle_timeout=None):
+        envs.append(dict(env))
+        return 0, ["[colab] Session READY."]
+
+    monkeypatch.setattr(provider, "_run_streaming", fake_run_envs)
+    await provider.create_session(
+        account=account, session_name="s", gpu_type="A100", high_mem=False, on_log=on_log, fail_fast=True
+    )
+    await provider.create_session(account=account, session_name="s", gpu_type="A100", high_mem=False, on_log=on_log)
+    assert envs[0].get("COLAB_CLI_ASSIGN_RETRIES") == "0" and "COLAB_CLI_ASSIGN_RETRIES" not in envs[1]
+
+    # G4 and H100 exist in one shape only: Colab answers HTTP 400 to their high-RAM shape even on an
+    # entitled account (the CLI words that as a missing entitlement), so the flag is never sent.
+    commands.clear()
+    logs.clear()
+
+    async def fake_run_ok(cmd, env, _on_log, idle_timeout=None):
+        commands.append(list(cmd))
+        return 0, ["[colab] Session READY."]
+
+    monkeypatch.setattr(provider, "_run_streaming", fake_run_ok)
+    for gpu in ("G4", "h100", "L4"):
+        await provider.create_session(account=account, session_name="s", gpu_type=gpu, high_mem=True, on_log=on_log)
+    assert len(commands) == 3 and not any("--high-mem" in cmd for cmd in commands)
+    assert any("single machine shape" in line for line in logs)
+
+    # Any other accelerator whose high-RAM shape is refused with a 400 is retried without it...
+    rejection = [
+        "[colab] Creating session 's'...",
+        "[colab] Backend rejected accelerator 'X9'. You may not have quota or entitlement for this "
+        "accelerator on your account. Try a different one (e.g. --gpu T4) or omit --gpu/--tpu for a CPU runtime.",
+    ]
+    commands.clear()
+    logs.clear()
+
+    async def fake_run_400(cmd, env, _on_log, idle_timeout=None):
+        commands.append(list(cmd))
+        return (1, rejection) if "--high-mem" in cmd else (0, ["[colab] Session READY."])
+
+    monkeypatch.setattr(provider, "_run_streaming", fake_run_400)
+    await provider.create_session(account=account, session_name="s", gpu_type="X9", high_mem=True, on_log=on_log)
+    assert len(commands) == 2 and "--high-mem" in commands[0] and "--high-mem" not in commands[1]
+    assert any("refused the high-RAM shape of X9" in line for line in logs)
+
+    # ...and an account that really lacks the accelerator is refused without the flag too: that is final.
+    commands.clear()
+
+    async def fake_run_no_entitlement(cmd, env, _on_log, idle_timeout=None):
+        commands.append(list(cmd))
+        return 1, rejection
+
+    monkeypatch.setattr(provider, "_run_streaming", fake_run_no_entitlement)
+    with pytest.raises(RuntimeError, match="rejected accelerator"):
+        await provider.create_session(account=account, session_name="s", gpu_type="X9", high_mem=True, on_log=on_log)
+    assert len(commands) == 2
+
     # A genuine failure still surfaces, with the readable reason.
     async def always_fail(cmd, _env, _on_log, idle_timeout=None):
         return 1, [line.replace("&shape=hm", "") for line in traceback_lines]

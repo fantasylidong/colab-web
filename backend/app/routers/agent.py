@@ -4,12 +4,13 @@ import json
 from typing import Any, Dict, List
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..db import get_db
 from ..deps import ALL_AGENT_SCOPES, AgentAuthContext, get_current_admin, require_agent_scope
-from ..models import AdminUser, AgentApiKey
+from ..models import AdminUser, AgentApiKey, RuntimeInstance
 from ..schemas import (
     AgentApiKeyCreateRequest,
     AgentApiKeyResponse,
@@ -195,6 +196,29 @@ async def list_runtime_events(
     _ctx: AgentAuthContext = Depends(require_agent_scope("read")),
 ) -> List[RuntimeEventItem]:
     return orchestrator.get_events(runtime_id)
+
+
+@router.get("/runtimes/{runtime_id}/milestones")
+async def stream_runtime_milestones(
+    runtime_id: str,
+    _ctx: AgentAuthContext = Depends(require_agent_scope("read")),
+    db: AsyncSession = Depends(get_db),
+) -> StreamingResponse:
+    if await db.get(RuntimeInstance, runtime_id) is None:
+        raise HTTPException(status_code=404, detail="Runtime not found")
+    await db.close()  # do not hold the auth/lookup transaction open during a long queue
+
+    async def events():
+        yield ": connected\n\n"
+        async for item in orchestrator.watch_milestones(runtime_id):
+            if item is None:
+                yield ": keepalive\n\n"
+            else:
+                yield f"event: {item['event']}\ndata: {json.dumps(item)}\n\n"
+
+    return StreamingResponse(events(), media_type="text/event-stream", headers={
+        "Cache-Control": "no-cache", "X-Accel-Buffering": "no",
+    })
 
 
 # ---------- ComfyUI Workflow Control Bridge ----------

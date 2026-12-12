@@ -66,6 +66,8 @@ async def init_db() -> None:
                 )
             rt_res = await conn.execute(text("PRAGMA table_info(runtime_instances)"))
             rt_cols = {row[1] for row in rt_res.fetchall()}
+            if "allocated_at" not in rt_cols:
+                await conn.execute(text("ALTER TABLE runtime_instances ADD COLUMN allocated_at DATETIME"))
             if "drive_account_id" not in rt_cols:
                 await conn.execute(
                     text(

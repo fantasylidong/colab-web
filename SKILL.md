@@ -25,6 +25,13 @@ Obtain an **Agent Control Key** (`cwa_...`) from the Colab Web UI (`密钥与配
    * Call `colab_get_notebook_schema(notebook_id, param_filter=...)` to inspect exact `#@param` names and choices before overriding them.
 2. **Launch GPU Machine**:
    * Call `colab_launch_notebook(account="<name_or_id>", notebook_id="...", gpu_type="G4"|"H100", params={...}, subdomain="...", wait_seconds=15)`.
+   * For a busy GPU, set `auto_retry_on_busy=true`, a bounded `max_queue_minutes`, and `wait_seconds=0`. Keep the returned runtime ID; do **not** launch again. Attach a background event listener (e.g. an agent host's line monitor) to the returned `milestones_path`. No per-retry AI turns are needed. With the existing base URL and a read-scoped Agent Control Key in the environment:
+
+     ```bash
+     python backend/watch_runtime.py "$RUNTIME_ID" --base-url "$BASE_URL" --until running
+     ```
+
+     `allocated` means a VM was acquired, **not** that inference is ready. On `running`, send the gateway request; on `waiting_drive_auth`, handle consent then reattach. On `error`, `stopping`, `stopped`, or `deleted`, stop waiting. A disconnected listener must reconnect to the **same** path; current milestones replay, so deduplicate by `(runtime_id, event)`. The listener alone never launches or prolongs a VM. The agent host must deliver stdout/exit as a wake-up event; an MCP HTTP request alone cannot wake a closed client.
    * Saved global Vault keys (e.g. `HF_TOKEN`) are injected automatically—do not ask the user to re-paste them unless missing.
 3. **Handle Google Drive OAuth Pause (if `status == "waiting_drive_auth"`)**:
    * Call `colab_get_runtime_status(runtime_id)` to retrieve `drive_auth_url`.

@@ -519,6 +519,9 @@ class RuntimeOrchestrator:
                             gpu_type=cand,
                             high_mem=high_mem,
                             on_log=on_log,
+                            # Colab has no waiting list to join: "queuing" is this loop asking again.
+                            # Ask each candidate once per round so the rounds stay short.
+                            fail_fast=auto_retry_on_busy,
                         )
                         assigned_gpu = cand
                         provisioned = True
@@ -564,17 +567,21 @@ class RuntimeOrchestrator:
                 except asyncio.TimeoutError:
                     pass
 
-            # Update assigned GPU & CU rate if fallback picked a different candidate
-            if assigned_gpu != gpu_type:
-                gpu_type = assigned_gpu
-                async with session_factory() as db:
-                    rt = await db.get(RuntimeInstance, runtime_id)
-                    if rt is not None:
-                        rt.gpu_type = assigned_gpu
-                        rt.cu_rate_per_hour = notebook_engine.estimate_cu_rate(assigned_gpu)
-                        rt.status = "provisioning"
-                        await db.commit()
-                self.broadcast_status(runtime_id, "provisioning")
+            # Only create_session success means a machine exists. Persist the milestone for
+            # late/reconnecting watchers, even when the primary GPU won (no fallback).
+            fallback = assigned_gpu != gpu_type
+            gpu_type = assigned_gpu
+            async with session_factory() as db:
+                rt = await db.get(RuntimeInstance, runtime_id)
+                if rt is None or rt.status in ("stopping", "stopped"):
+                    return
+                rt.gpu_type = assigned_gpu
+                rt.cu_rate_per_hour = notebook_engine.estimate_cu_rate(assigned_gpu)
+                rt.allocated_at = utcnow()
+                rt.status = "provisioning"
+                await db.commit()
+            self.broadcast_status(runtime_id, "provisioning")
+            if fallback:
                 await on_log(
                     f"[gpu-scheduler] Assigned fallback GPU '{assigned_gpu}' (rate={notebook_engine.estimate_cu_rate(assigned_gpu)} CU/h)."
                 )
@@ -987,6 +994,32 @@ class RuntimeOrchestrator:
         if runtime is not None:
             runtime.last_activity_at = utcnow()
             await db.commit()
+
+    async def watch_milestones(self, runtime_id: str):
+        """Yield only allocation/actionable state, never notebook-generated logs or secrets."""
+        sent_allocation = False
+        while True:
+            # Take the event BEFORE reading state: a commit during the read cannot be missed.
+            changed = self._get_status_event(runtime_id)
+            async with get_session_factory()() as db:
+                rt = await db.get(RuntimeInstance, runtime_id)
+            if rt is None:
+                yield {"event": "deleted", "runtime_id": runtime_id}
+                return
+            info = {"runtime_id": rt.id, "gpu_type": rt.gpu_type, "status": rt.status}
+            if rt.status in ("stopping", "stopped", "error"):
+                yield {"event": rt.status, **info}
+                return
+            if not sent_allocation and (rt.allocated_at or rt.status in ("waiting_drive_auth", "launching_notebook", "running")):
+                sent_allocation = True
+                yield {"event": "allocated", **info}
+            if rt.status in ("waiting_drive_auth", "running"):
+                yield {"event": rt.status, **info}
+                return
+            try:
+                await asyncio.wait_for(changed.wait(), 20)
+            except asyncio.TimeoutError:
+                yield None  # SSE keepalive; also recheck durable state after a missed signal
 
     async def wait_until_running(
         self,

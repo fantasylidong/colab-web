@@ -146,6 +146,7 @@ class RuntimeInstance(Base):
     cu_rate_per_hour: Mapped[float] = mapped_column(Float, default=8.7, nullable=False)
     estimated_cu_consumed: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
 
+    allocated_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
     started_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)
     last_activity_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
     stopped_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime(), nullable=True)

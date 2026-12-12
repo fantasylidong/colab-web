@@ -195,6 +195,8 @@ async def test_mcp_server_end_to_end_multi_account_actions_and_comfyui(
                         "account": "ultra-ai",
                         "notebook_id": "ComfyUI_PRO6000_Video_Studio",
                         "gpu_type": "G4",
+                        "auto_retry_on_busy": True,
+                        "max_queue_minutes": 1,
                         "mount_drive": True,
                     },
                 },
@@ -204,7 +206,18 @@ async def test_mcp_server_end_to_end_multi_account_actions_and_comfyui(
     assert launch_call["isError"] is False
     rt_id = launch_call["structuredContent"]["runtime_id"]
 
-    # Wait until waiting_drive_auth
+    milestones = launch_call["structuredContent"]["milestones_path"]
+    assert milestones == f"/api/agent/runtimes/{rt_id}/milestones"
+    assert (await client.get(milestones)).status_code == 401
+    feed = await asyncio.wait_for(client.get(milestones, headers=ro_headers), 5)
+    assert feed.status_code == 200 and feed.headers["content-type"].startswith("text/event-stream")
+    messages = [json.loads(line[6:]) for line in feed.text.splitlines() if line.startswith("data: ")]
+    assert [m["event"] for m in messages] == ["allocated", "waiting_drive_auth"]
+    assert all(set(m) == {"event", "runtime_id", "status", "gpu_type"} and m["gpu_type"] == "G4" for m in messages)
+    async with get_session_factory()() as db:
+        assert (await db.get(RuntimeInstance, rt_id)).allocated_at is not None
+
+    # The allocation feed closed for the actionable Drive consent step.
     status_data = {}
     for _ in range(40):
         st_call = (
