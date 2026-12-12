@@ -11,6 +11,9 @@
 # Ollama 本身没有鉴权，本笔记会在它前面架一层 **API Key 鉴权代理**，公网端口只有带 Key 才能访问。
 #
 # > 多个模型用逗号分隔，按需自动加载/卸载；语音合成与转写需要拉取支持对应能力的模型（见 Ollama 模型库的能力标签）。
+#
+# > **新架构模型**（例如 `qwen4`）需要较新的 Ollama：第 2️⃣ 步留空即安装最新版。模型权重超过显卡显存时，
+# > 超出的部分会由 CPU 计算，速度明显变慢，第 3️⃣ 步会给出提醒；`qwen4`（约 37 GB）建议用 A100 / H100 / G4。
 
 # %%
 #@title 2️⃣ 安装 Ollama { display-mode: "form" }
@@ -38,7 +41,7 @@ print(f"✅ Ollama 已安装：{ollama_bin}")
 
 # %%
 #@title 3️⃣ 启动 Ollama 服务并拉取模型 { display-mode: "form" }
-#@markdown ### 要拉取的模型（逗号分隔，名称见 https://ollama.com/library ）
+#@markdown ### 要拉取的模型（逗号分隔，名称见 https://ollama.com/library ；也可写 `hf.co/<用户>/<GGUF 仓库>:<量化>`）
 MODELS = "gemma3:12b, nomic-embed-text" #@param {type:"string"}
 #@markdown ### 运行参数
 CONTEXT_LENGTH = 16384 #@param {type:"integer"}
@@ -53,6 +56,7 @@ ENABLE_PUBLIC_TUNNEL = True #@param {type:"boolean"}
 WAIT_TIMEOUT_MINUTES = 30 #@param {type:"integer"}
 
 # @@BOOTSTRAP
+import json
 import os
 import subprocess
 
@@ -88,15 +92,64 @@ server = cw.start_background([ollama_bin, "serve"], server_log, env=serve_env)
 internal_base = f"http://127.0.0.1:{internal_port}"
 cw.wait_http(f"{internal_base}/api/version", timeout_minutes=3, proc=server, log_path=server_log, label="Ollama")
 
+status, body = cw.http_request(f"{internal_base}/api/version")
+ollama_version = (json.loads(body).get("version") if status == 200 else "") or "未知"
+print(f"🦙 Ollama {ollama_version}")
+
+
+def explain_pull_failure(model, error, version):
+    """Turn the server's reason for a failed pull into what to do about it."""
+    low = (error or "").lower()
+    if "newer version of ollama" in low:
+        return (
+            f"模型 {model} 需要比 {version} 更新的 Ollama。把第 2️⃣ 步的 OLLAMA_VERSION 留空（安装最新版）"
+            "后重新运行第 2️⃣、3️⃣ 步。"
+        )
+    if any(hint in low for hint in ("file does not exist", "not found", "manifest unknown")):
+        return f"模型库里没有 {model}：请到 https://ollama.com/library 核对名称和标签。"
+    if "no space left" in low:
+        return f"磁盘空间不足，放不下 {model}：换更小的量化，或先删掉不用的模型。"
+    return f"模型 {model} 拉取失败：{(error or '原因未知，见上方输出').strip()[:300]}"
+
+
+def vram_fit_warnings(sizes, vram_gib):
+    """Models whose weights alone do not fit the GPU: the overflow runs on the CPU, much slower."""
+    warnings = []
+    for name, size_bytes in sizes:
+        size_gib = size_bytes / 1024**3
+        if vram_gib > 0 and size_gib > vram_gib * 0.92:
+            warnings.append(
+                f"{name} 的权重约 {size_gib:.1f} GB，当前显卡只有 {vram_gib:.0f} GB 显存：超出部分会放进内存由 CPU "
+                "计算，速度明显变慢。建议换显存更大的显卡（A100 / H100 / G4），或拉取更小的量化版本。"
+            )
+    return warnings
+
+
 models = cw.split_list(MODELS)
 failed = []
+pull_errors = {}
 for model in models:
     print(f"\n⬇️ 正在拉取模型 {model} ...")
     result = cw.run([ollama_bin, "pull", model], env=serve_env, check=False)
     if result.returncode != 0:
         failed.append(model)
-        print(f"⚠️ 模型 {model} 拉取失败（名称是否正确？），已跳过。")
+        # The CLI streams its progress to the log; ask the server once more for the actual reason.
+        status, body = cw.http_request(
+            f"{internal_base}/api/pull", method="POST", json_body={"model": model, "stream": False}, timeout=20
+        )
+        try:
+            reason = json.loads(body).get("error", "") if status else ""
+        except ValueError:
+            reason = ""
+        pull_errors[model] = explain_pull_failure(model, reason, ollama_version)
+        print("⚠️", pull_errors[model], "已跳过。")
 ready_models = [m for m in models if m not in failed]
+
+status, body = cw.http_request(f"{internal_base}/api/tags")
+pulled_sizes = [(m.get("name", ""), int(m.get("size") or 0)) for m in json.loads(body).get("models", [])] if status == 200 else []
+fit_warnings = vram_fit_warnings(pulled_sizes, cw.gpu_memory_gib())
+for warning in fit_warnings:
+    print("⚠️", warning)
 
 proxy = cw.start_auth_proxy(PORT, internal_port, api_key)
 cw.wait_http(
@@ -125,6 +178,9 @@ cw.announce(
         "internal_port": internal_port,
         "models": ready_models,
         "failed_models": failed,
+        "pull_errors": pull_errors,
+        "fit_warnings": fit_warnings,
+        "ollama_version": ollama_version,
     },
 )
 
@@ -156,15 +212,23 @@ status, body = cw.http_request(
     f"{base}/v1/chat/completions",
     method="POST",
     headers=headers,
-    json_body={"model": model, "messages": [{"role": "user", "content": TEST_PROMPT}], "max_tokens": 512},
-    timeout=600,
+    # 思考型模型（qwen4、deepseek-r1 等）先输出思考再作答，额度要留够
+    json_body={"model": model, "messages": [{"role": "user", "content": TEST_PROMPT}], "max_tokens": 2048},
+    timeout=900,
 )
 elapsed = time.perf_counter() - t0
 if status != 200:
     raise RuntimeError(f"❌ 对话测试失败 HTTP {status}: {body[:400]!r}")
 data = json.loads(body)
 tokens = (data.get("usage") or {}).get("completion_tokens") or 0
-print(f"\n🧪 {model} 回复：\n{data['choices'][0]['message']['content']}\n")
+message = data["choices"][0]["message"]
+answer = message.get("content") or ""
+thinking = message.get("reasoning") or message.get("reasoning_content") or ""
+if thinking:
+    print(f"\n💭 {model} 先思考了约 {len(thinking)} 个字符（接口里在 message.reasoning 字段）。")
+if not answer and thinking:
+    print("⚠️ 输出额度全部用在了思考上，还没开始作答：调用时请调大 max_tokens，或降低 reasoning_effort。")
+print(f"\n🧪 {model} 回复：\n{answer}\n")
 print(f"⏱️ 用时 {elapsed:.1f}s（含首次加载），生成 {tokens} tokens，约 {tokens / max(elapsed, 0.01):.1f} tok/s")
 cw.emit("benchmark", station="ollama", model=model, seconds=round(elapsed, 2), completion_tokens=tokens)
 

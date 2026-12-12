@@ -56,9 +56,9 @@ notebooks:
 
   LlamaCPP_H100_GGUF_Station.ipynb:
     title: "llama.cpp H100 GGUF 大模型工作站"
-    description: "基于 llama-server 的 H100 / A100 / G4 GGUF 推理工作站，支持 Qwen3.8-40B / GLM-5.3-Flash 与任意 HF GGUF，提供网页聊天、OpenAI /v1 与 Anthropic /v1/messages 双兼容接口。"
+    description: "基于 llama-server 的 H100 / A100 / G4 GGUF 推理工作站，支持 Qwen4-35B-A3B / Qwen3.8-40B / GLM-5.3-Flash 与任意 HF GGUF，提供网页聊天、OpenAI /v1 与 Anthropic /v1/messages 双兼容接口。缓存的 llama-server 不认识新模型架构时会自动重新编译。"
     default_gpu: H100
-    default_port: 8080
+    default_port: 18081
     service_type: llamacpp
     capabilities: [chat, completions, anthropic, vision, tools, embeddings]
     health_path: /health
@@ -69,7 +69,7 @@ notebooks:
         label: "热切换 GGUF 模型"
         description: "运行 Cell 3 + Cell 4 拉取新预设或自定义 HF GGUF 模型并重启 llama-server。"
         cells: [3, 4]
-        exposed_params: [MODEL_PRESET, CUSTOM_HF_REPO_OR_URL, CUSTOM_QUANT_KEYWORD, ENABLE_VISION_MMPROJ, CTX_SIZE, KV_CACHE_TYPE, OFFLOAD_MODE]
+        exposed_params: [MODEL_PRESET, CUSTOM_HF_REPO_OR_URL, CUSTOM_QUANT_KEYWORD, ENABLE_VISION_MMPROJ, CTX_SIZE, KV_CACHE_TYPE, OFFLOAD_MODE, QWEN4_PROFILE]
       - name: benchmark_speed
         label: "测速与连通性压测"
         description: "执行 Cell 5 发送测试提示词并输出生成吞吐速度 (tok/s)。"
@@ -92,7 +92,7 @@ notebooks:
 
   vLLM_H100_Coding_Station.ipynb:
     title: "vLLM H100 超长上下文编程工作站"
-    description: "面向 H100 / A100 / G4 打造的通用 vLLM OpenAI 兼容推理与编程工作站，支持 FP8 量化、FP8 KV Cache、Prefix Caching 与任意 Hugging Face 仓库。"
+    description: "面向 H100 / A100 / G4 打造的通用 vLLM OpenAI 兼容推理与编程工作站，支持 FP8 量化、FP8 / NVFP4 KV Cache、Prefix Caching 与任意 Hugging Face 仓库。填 Qwen/Qwen4-35B-A3B 即自动改用官方 FP8 权重并配好 qwen4 解析器；稳定版 vLLM 不认识新架构时自动升级到 nightly。"
     default_gpu: H100
     default_port: 8000
     service_type: vllm
@@ -105,7 +105,7 @@ notebooks:
         label: "热切换 Hugging Face 模型"
         description: "运行 Cell 3 + Cell 4 切换新模型 ID / 量化与上下文配置并重启 vLLM 服务。"
         cells: [3, 4]
-        exposed_params: [MODEL_INPUT, MAX_MODEL_LEN, QUANTIZATION_MODE, KV_CACHE_DTYPE, GPU_MEMORY_UTILIZATION, TOOL_CALL_PARSER, REASONING_PARSER]
+        exposed_params: [MODEL_INPUT, MAX_MODEL_LEN, QUANTIZATION_MODE, KV_CACHE_DTYPE, GPU_MEMORY_UTILIZATION, TOOL_CALL_PARSER, REASONING_PARSER, ENABLE_MTP_SPECULATIVE]
       - name: benchmark_speed
         label: "测速与代码生成压测"
         description: "执行 Cell 5 测试 OpenAI API 连通性与代码生成吞吐速度 (tok/s)。"
@@ -133,7 +133,7 @@ notebooks:
 
   Ollama_Multimodal_Station.ipynb:
     title: "Ollama 多模态模型工作站"
-    description: "一键拉起 Ollama 模型库里的任意模型（对话 / 看图 / 工具调用 / 向量 / 语音），同时提供 OpenAI 与 Anthropic 兼容接口，前置 API Key 鉴权代理。T4 可跑小模型，大模型建议 L4 / A100。"
+    description: "一键拉起 Ollama 模型库里的任意模型（对话 / 看图 / 工具调用 / 向量 / 语音），同时提供 OpenAI 与 Anthropic 兼容接口，前置 API Key 鉴权代理。T4 可跑小模型，大模型建议 L4 / A100；qwen4（约 37 GB）建议 A100 / H100 / G4。"
     default_gpu: L4
     default_port: 11434
     service_type: ollama

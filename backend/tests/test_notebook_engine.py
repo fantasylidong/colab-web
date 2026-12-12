@@ -54,7 +54,8 @@ def test_discover_real_and_sample_notebooks(test_settings) -> None:
     llamacpp = by_filename["LlamaCPP_H100_GGUF_Station.ipynb"]
     assert llamacpp.service_type == "llamacpp"
     assert llamacpp.default_gpu == "H100"
-    assert llamacpp.default_port == 8080
+    port_param = next(p for p in llamacpp.params if p.name == "PORT")
+    assert llamacpp.default_port == port_param.default == 18081
     assert any(p.name == "MODEL_PRESET" for p in llamacpp.params)
 
     hello = by_filename["hello_gpu_test.ipynb"]

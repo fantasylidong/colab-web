@@ -276,6 +276,21 @@ def gpu_summary():
     return out.stdout.strip().splitlines()[0] if out.returncode == 0 and out.stdout.strip() else ""
 
 
+def gpu_memory_gib():
+    """Total memory of the first NVIDIA GPU in GiB, or 0.0 when there is none."""
+    if not shutil.which("nvidia-smi"):
+        return 0.0
+    out = subprocess.run(
+        ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+        capture_output=True,
+        text=True,
+    )
+    try:
+        return float(out.stdout.strip().splitlines()[0]) / 1024.0 if out.returncode == 0 else 0.0
+    except (IndexError, ValueError):
+        return 0.0
+
+
 def free_port(port):
     """Kill whatever still listens on a TCP port (stale server from a previous run)."""
     if shutil.which("fuser"):

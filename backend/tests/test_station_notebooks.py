@@ -696,3 +696,56 @@ def test_speaches_station_patches_the_mandarin_language_code(tmp_path) -> None:
     for voice in ("zf_xiaoxiao", "af_heart"):
         handle(Mgr(), type("R", (), {"voice": voice, "model": "m", "text": "t"})())
     assert seen == {"zf_xiaoxiao": "cmn", "af_heart": "en-us"}
+
+
+def test_ollama_station_explains_failed_pulls_and_oversized_models(tmp_path, monkeypatch) -> None:
+    """New-architecture models (qwen4...) need a recent Ollama and a big GPU: say so instead of guessing."""
+    source = (STATION_DIR / "ollama.station.py").read_text(encoding="utf-8")
+    start = source.index("def explain_pull_failure")
+    helpers: Dict[str, object] = {}
+    exec(compile(source[start : source.index("models = cw.split_list(MODELS)")], "<ollama>", "exec"), helpers)
+    explain, fit = helpers["explain_pull_failure"], helpers["vram_fit_warnings"]
+
+    too_old = explain(
+        "qwen4",
+        "pull model manifest: 412: \n\nThe model you are attempting to pull requires a newer version of Ollama.",
+        "0.40.12",
+    )
+    assert "0.40.12" in too_old and "OLLAMA_VERSION 留空" in too_old
+    assert "核对名称" in explain("qwen9", "pull model manifest: file does not exist", "0.40.21")
+    assert "磁盘空间不足" in explain("qwen4", "write /root/x: no space left on device", "0.40.21")
+    assert explain("qwen4", "", "0.40.21").startswith("模型 qwen4 拉取失败：原因未知")
+
+    gib = 1024**3
+    warnings = fit([("qwen4:latest", 37 * gib), ("nomic-embed-text", int(0.3 * gib))], 22.5)
+    assert len(warnings) == 1 and "qwen4:latest" in warnings[0] and "37.0 GB" in warnings[0]
+    assert fit([("qwen4:latest", 37 * gib)], 79.6) == []
+    assert fit([("qwen4:latest", 37 * gib)], 0.0) == []  # no GPU visible: nothing to compare against
+
+    # The VRAM figure comes from nvidia-smi.
+    spec = importlib.util.spec_from_file_location("cw_station_gpu_probe", STATION_DIR / "cw_station.py")
+    cw = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cw)
+    fake = tmp_path / "nvidia-smi"
+    fake.write_text("#!/bin/sh\necho 81559\n", encoding="utf-8")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+    assert round(cw.gpu_memory_gib(), 1) == 79.6
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    assert cw.gpu_memory_gib() == 0.0
+
+
+def test_external_llm_stations_offer_qwen4(test_settings) -> None:
+    """The vLLM and llama.cpp stations expose what a Qwen4 launch needs as form fields."""
+    vllm = {p.name: p for p in notebook_engine.get_notebook("vLLM_H100_Coding_Station").params}
+    assert "qwen4" in vllm["TOOL_CALL_PARSER"].choices and "qwen4" in vllm["REASONING_PARSER"].choices
+    assert "nvfp4" in vllm["KV_CACHE_DTYPE"].choices
+    assert vllm["ENABLE_MTP_SPECULATIVE"].default is True and vllm["AUTO_UPGRADE_VLLM_FOR_NEW_ARCH"].default is True
+    # Existing presets keep working: the defaults are the same strings as before.
+    assert vllm["TOOL_CALL_PARSER"].default.startswith("auto") and vllm["REASONING_PARSER"].default.startswith("none")
+
+    llama = {p.name: p for p in notebook_engine.get_notebook("LlamaCPP_H100_GGUF_Station").params}
+    qwen4_presets = [c for c in llama["MODEL_PRESET"].choices if c.startswith("Qwen4-35B-A3B")]
+    assert len(qwen4_presets) == 2 and llama["MODEL_PRESET"].default.startswith("DavidAU")
+    assert llama["QWEN4_PROFILE"].default.startswith("stable") and len(llama["QWEN4_PROFILE"].choices) == 2
+    assert llama["BINARY_CACHE_MAX_AGE_DAYS"].default == 7

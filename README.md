@@ -14,6 +14,7 @@
 - [使用说明](#使用说明)
   - [1. Colab 账户](#1-colab-账户)
   - [2. 笔记模板与启动](#2-笔记模板与启动)
+    - [部署 Qwen4](#部署-qwen4)
   - [3. 运行实例](#3-运行实例)
   - [4. 对话与 API Key](#4-对话与-api-key)
   - [5. 多模态网关](#5-多模态网关)
@@ -44,8 +45,8 @@
 | `Xinference_AllInOne_Station` | [Xinference](https://github.com/xorbitsai/inference)：自带模型库与 Web 管理界面 | 对话、向量、重排、生图、语音、视频 | A100 |
 | `Universal_App_Launcher` | 任意 GitHub 项目 | 取决于项目 | 按需 |
 | `hello_gpu_test` | 最小连通性测试服务 | — | T4 |
-| `vLLM_H100_Coding_Station` ¹ | vLLM 超长上下文编程工作站 | 对话、看图、工具调用 | H100 |
-| `LlamaCPP_H100_GGUF_Station` ¹ | llama.cpp GGUF 工作站 | 对话、看图、工具调用、向量 | H100 |
+| `vLLM_H100_Coding_Station` ¹ | vLLM 超长上下文编程工作站（任意 Hugging Face 仓库，含 Qwen4） | 对话、看图、工具调用 | H100 |
+| `LlamaCPP_H100_GGUF_Station` ¹ | llama.cpp GGUF 工作站（任意 GGUF，含 Qwen4） | 对话、看图、工具调用、向量 | H100 |
 | `ComfyUI_PRO6000_Video_Studio` ¹ | ComfyUI 视频工作站（Wan 2.2、MiniMax H3、LTX-2.5、HunyuanVideo 1.5） | 生图、视频 | G4 |
 
 ¹ 这三个笔记维护在独立仓库里，不随本仓库分发。把它们所在的目录填进 `EXTRA_NOTEBOOKS_DIRS` 后会一并出现，见[外部笔记目录](#外部笔记目录)。
@@ -217,6 +218,23 @@ curl http://127.0.0.1:8000/gateway/v1/chat/completions \
 
 - 直接运行：`.env` 里写 `EXTRA_NOTEBOOKS_DIRS=/path/to/my-colab`
 - Docker：取消 `docker-compose.yml` 里 `../my-colab:/app/extra-notebooks:ro` 的注释，并在 `.env` 里写 `EXTRA_NOTEBOOKS_DIRS=/app/extra-notebooks`
+
+#### 部署 Qwen4
+
+`Qwen/Qwen4-35B-A3B`（2026 年 12 月发布）用的是全新的架构：35B 主模型每次只激活 3B，另带一张约 20B 的 N-gram 嵌入表和 MTP 多 token 预测头，原生 100 万 token 上下文，默认开启思考。各推理引擎都是在它发布之后才加上支持的，所以**引擎版本必须够新**：
+
+| 笔记本 | 怎么填 | 引擎最低版本 | 建议显卡 | 备注 |
+| --- | --- | --- | --- | --- |
+| `Ollama_Multimodal_Station` | `MODELS` 填 `qwen4` | Ollama 0.40.21（笔记默认装最新版） | A100 / H100 / G4 | 权重约 37 GB。显存放不下时启动日志会提醒；版本过旧时拉取会失败并提示重装 |
+| `LlamaCPP_H100_GGUF_Station` ¹ | `MODEL_PRESET` 选 Qwen4 官方 GGUF 的 `Q4_K_M`（32.9 GB）或 `Q8_0`（49 GB） | 2026-12-03 之后的 llama.cpp | A100 40GB 起（Q4），H100 / G4（Q8） | 缓存的 `llama-server` 不认识 `qwen4exp` 架构时自动重新编译。约 11 GB 的 N-gram 表按需从磁盘读，不占显存 |
+| `vLLM_H100_Coding_Station` ¹ | `MODEL_INPUT` 填 `Qwen/Qwen4-35B-A3B` | vLLM nightly（稳定版 0.34.0 还不支持，笔记会自动升级） | H100 / G4，申请标准规格，不传 `--high-mem` | 自动量化模式下，支持 FP8 且显存低于 90 GiB 时会尝试官方 `-FP8` 权重；也可直接指定 FP8 仓库。FP8 配方仍需约 40 GB 显存和约 20 GB 主机内存，启动前应检查实际可用容量 |
+| `Xinference_AllInOne_Station` | — | — | — | Xinference 5.0 的模型库里有 `qwen4-35b-a3b`，但它要求运行在带 Qwen4 支持的 vLLM 环境里，本笔记的安装方式满足不了，暂不建议 |
+
+调用时的注意点：
+
+- **思考**：Qwen4 默认以 `reasoning_effort="high"` 思考后再作答，思考内容在 `message.reasoning`（vLLM、Ollama）或 `message.reasoning_content`（llama.cpp）里，不在 `content` 里。`max_tokens` 给得太小，额度会全花在思考上，`content` 为空。想更快就在请求里传 `"reasoning_effort": "low"`（vLLM、Ollama）。完全关闭思考的写法各引擎不同：vLLM 传 `"reasoning_effort": "none"`，Ollama 传 `"reasoning_effort": "off"`，llama.cpp 传 `"chat_template_kwargs": {"enable_thinking": false}`。网关原样转发这些字段。
+- **采样参数**（官方建议）：思考模式 `temperature=1.0, top_p=0.95, top_k=20`；关闭思考时 `temperature=0.7, top_p=0.8, top_k=20, presence_penalty=1.5`。
+- **llama.cpp 的稳定配置**：llama.cpp 的 CUDA 后端目前对 Qwen4 还有未修复的崩溃（开 Flash Attention 时，约 2 万 token 以上的提示词会随机报非法内存访问，上游 issue #33871）。笔记的 `QWEN4_PROFILE` 默认选 `stable`：关闭 Flash Attention、KV Cache 用 f16。上游修好后可以改成 `fast`。
 
 ### 3. 运行实例
 
@@ -834,6 +852,7 @@ cd ../backend && python -m pytest
 - 编辑器格式工作流的转换依赖那台 ComfyUI 的节点定义。节点包如果用了非标准的自定义控件，转换出的参数可能错位；这时 ComfyUI 会报出具体节点，改用「导出 (API)」的 JSON 导入即可。
 - 自带节点图的 31 个工作流按上游的模型文件名加载模型（每张卡片里有清单）。本项目不负责下载这些模型，文件名不一致时用 `node_overrides` 改，或直接替换节点图。它们目前只在模拟模式和测试里验证过参数写入与素材接线，还没有在真实 ComfyUI 上逐个出过图。
 - 「RIFE 补帧」只做 2×（48fps）；选 60fps 时也按 48fps 处理，并在任务记录里说明。
+- Qwen4 的部署参数（Ollama、llama.cpp、vLLM）是对照各引擎的官方文档和模型的真实配置文件写的，尚未在真实 Colab 的 H100 / G4 上实跑。各引擎对 Qwen4 的支持都只有几天，仍在快速修 bug，遇到问题先把引擎升到最新。
 - Google Colab 付费 CU 余额和当前消耗速率可按账户手动查询；它不包含免费版的动态使用限制，也不替代账单。本项目记录的运行消耗仍按费率表估算。
 
 ---
