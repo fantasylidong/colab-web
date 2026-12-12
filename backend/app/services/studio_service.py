@@ -46,8 +46,23 @@ from .comfyui_service import (
     comfyui_service,
     patch_comfyui_workflow,
 )
+from .studio_library import (
+    MEDIA_PARAMS,
+    adapt_to_installed_nodes,
+    apply_h3_frame_interpolation,
+    apply_param_mapping,
+    bundle_digest,
+    chain_extra_loras,
+    h3_video_nodes,
+    load_bundled_workflows,
+    parse_mapping,
+    required_models,
+    wire_h3_media,
+)
 
-# 10 built-in flagship workflows blending Colab PRO 6000 Video Studio + Drawing Studio pipelines
+# Engine presets that run whatever workflow of that engine the ComfyUI machine has (see
+# COMFY_TEMPLATE_CANDIDATES), plus two with an embedded graph. The runnable workflows bundled under
+# templates/studio_workflows are added to these by builtin_workflow_metas().
 BUILTIN_WORKFLOWS: List[Dict[str, Any]] = [
     {
         "slug": "minimax-h3-fl2va-t2v",
@@ -368,6 +383,9 @@ _EMBEDDED_EXTRA_INPUTS = {
     "scheduler": "scheduler",
 }
 
+# Graph parameters that only mean something where a workflow's mapping gives them a target input.
+_MAPPED_ONLY_PARAMS = ("steps", "cfg", "shift", "sampler", "scheduler", "denoise", "grow_mask_by", "frames")
+
 _IMAGE_LOADER_INPUTS = {"LoadImage": "image", "LoadImageMask": "image"}
 _VIDEO_LOADER_INPUTS = {"LoadVideo": "file", "VHS_LoadVideo": "video"}
 
@@ -386,7 +404,15 @@ def _safe_json_loads(raw: str, fallback: Any) -> Any:
         return fallback
 
 
+def builtin_workflow_metas() -> List[Dict[str, Any]]:
+    """Every built-in workflow: the engine presets above, then the bundled runnable workflows."""
+    taken = {meta["slug"] for meta in BUILTIN_WORKFLOWS}
+    return BUILTIN_WORKFLOWS + [meta for meta in load_bundled_workflows() if meta["slug"] not in taken]
+
+
 def _build_default_graph_for_workflow(meta: Dict[str, Any]) -> Dict[str, Any]:
+    if meta.get("bundled_graph"):
+        return copy.deepcopy(meta["bundled_graph"])
     if meta.get("graph"):
         return copy.deepcopy(EMBEDDED_GRAPHS[meta["graph"]])
     g = copy.deepcopy(DEFAULT_MOCK_WORKFLOW_GRAPH)
@@ -471,6 +497,7 @@ def align_studio_params(
         "grow_mask_by",
         "seedvr2_preset",
         "moss_variant",
+        "guide_tail_frames",
     ):
         val = getattr(req, field, None)
         if val is not None:
@@ -503,6 +530,12 @@ def align_studio_params(
     # 2. MOSS Base / SFT recommendations & anti-footgun guardrails
     elif engine == "moss":
         variant = str(params.get("moss_variant") or "sft").lower()
+        # A workflow with its own graph and mapping loads one fixed MOSS model: the variant is a
+        # property of that graph, not something a request can switch.
+        pinned = str(defaults.get("moss_variant") or "").lower()
+        if pinned and _safe_json_loads(workflow.param_mapping_json, {}) and variant != pinned:
+            notes.append(f"该工作流固定使用 MOSS {pinned.upper()} 模型，已忽略请求中的 {variant.upper()} 切换")
+            variant = pinned
         params["moss_variant"] = variant
         if variant == "base":
             params.setdefault("steps", 36)
@@ -558,9 +591,20 @@ def align_studio_params(
 
 
 def apply_loras_to_graph(graph: Dict[str, Any], loras: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], List[str]]:
+    """Apply LoRA slots to a graph.
+
+    A slot is matched to a LoRA loader node by its ``node_id``, else by the file the node already
+    loads. Enabled LoRAs with no node of their own are inserted into the model chain; a graph that
+    has no model chain (the offline preview graph) records them as stand-alone loader nodes.
+    """
     patched = copy.deepcopy(graph)
     changes: List[str] = []
-    extra_idx = 0
+    loader_ids = [
+        node_id
+        for node_id, node in patched.items()
+        if isinstance(node, dict) and "lora_name" in (node.get("inputs") or {})
+    ]
+    extras: List[Dict[str, Any]] = []
     for lora in loras:
         if not isinstance(lora, dict) or not lora.get("name"):
             continue
@@ -568,25 +612,38 @@ def apply_loras_to_graph(graph: Dict[str, Any], loras: List[Dict[str, Any]]) -> 
         node_id = str(lora.get("node_id") or "").strip()
         sm = float(lora.get("strength_model", 1.0)) if enabled else 0.0
         sc = float(lora.get("strength_clip", 1.0)) if enabled else 0.0
-        if node_id and node_id in patched and isinstance(patched[node_id], dict):
-            inputs = patched[node_id].setdefault("inputs", {})
+        if not (node_id and isinstance(patched.get(node_id), dict)):
+            node_id = next(
+                (nid for nid in loader_ids if patched[nid]["inputs"]["lora_name"] == lora["name"]), ""
+            )
+        if node_id:
+            node = patched[node_id]
+            inputs = node.setdefault("inputs", {})
             inputs["lora_name"] = str(lora["name"])
             inputs["strength_model"] = sm
-            inputs["strength_clip"] = sc
+            if node.get("class_type") != "LoraLoaderModelOnly":
+                inputs["strength_clip"] = sc
             changes.append(f"{node_id}.lora({lora['name']}@{sm:.2f})")
         elif enabled:
-            extra_idx += 1
-            new_id = f"lora_chain_{extra_idx}"
-            patched[new_id] = {
-                "class_type": "LoraLoader",
-                "_meta": {"title": f"Auto-Chained LoRA #{extra_idx}"},
-                "inputs": {
-                    "lora_name": str(lora["name"]),
-                    "strength_model": sm,
-                    "strength_clip": sc,
-                },
-            }
-            changes.append(f"{new_id}.lora({lora['name']}@{sm:.2f})")
+            extras.append({"name": str(lora["name"]), "strength_model": sm, "strength_clip": sc})
+
+    if extras:
+        inserted = chain_extra_loras(patched, extras) if graph_is_executable(patched) else []
+        if inserted:
+            changes += [f"{nid}.lora({lora['name']}@{lora['strength_model']:.2f})" for nid, lora in zip(inserted, extras)]
+        else:
+            for idx, lora in enumerate(extras, start=1):
+                new_id = f"lora_chain_{idx}"
+                patched[new_id] = {
+                    "class_type": "LoraLoader",
+                    "_meta": {"title": f"Auto-Chained LoRA #{idx}"},
+                    "inputs": {
+                        "lora_name": lora["name"],
+                        "strength_model": lora["strength_model"],
+                        "strength_clip": lora["strength_clip"],
+                    },
+                }
+                changes.append(f"{new_id}.lora({lora['name']}@{lora['strength_model']:.2f})")
     return patched, changes
 
 
@@ -840,28 +897,72 @@ class StudioService:
         if wf_count == 0 or proj_count == 0:
             await self.seed_defaults(db)
         if not self._embedded_graphs_synced:
-            await self._sync_embedded_graphs(db)
+            await self.sync_builtin_workflows(db)
             self._embedded_graphs_synced = True
 
-    async def _sync_embedded_graphs(self, db: AsyncSession) -> None:
-        """Give built-in presets seeded by an older version their embedded graph, unless the user
-        has imported a node graph of their own for them."""
+    @staticmethod
+    def _apply_bundled_meta(wf: StudioWorkflow, meta: Dict[str, Any]) -> None:
+        """Write a bundled workflow's graph, mapping and presentation onto its database row."""
+        graph, mapping = meta["bundled_graph"], meta["param_mapping"]
+        wf.name = meta["name"]
+        wf.category = meta["category"]
+        wf.engine_family = meta["engine_family"]
+        wf.description = meta["description"]
+        wf.workflow_json = json.dumps(graph, ensure_ascii=False)
+        wf.param_mapping_json = json.dumps(mapping, ensure_ascii=False)
+        wf.default_params_json = json.dumps(meta.get("default_params") or {}, ensure_ascii=False)
+        wf.lora_slots_json = json.dumps(meta.get("lora_slots") or [], ensure_ascii=False)
+        wf.tags_json = json.dumps(meta.get("tags") or [], ensure_ascii=False)
+        wf.bundled_digest = bundle_digest(graph, mapping)
+
+    async def sync_builtin_workflows(self, db: AsyncSession) -> None:
+        """Bring the built-in workflows of an existing database up to date with this version.
+
+        Adds built-ins that did not exist when the database was first seeded, gives presets their
+        embedded graph, and refreshes bundled workflows whose files changed - but never one whose
+        node graph the user has replaced with their own.
+        """
+        await self.seed_defaults(db)
         changed = False
-        for meta in BUILTIN_WORKFLOWS:
-            if not meta.get("graph"):
-                continue
+        for meta in builtin_workflow_metas():
             wf = (
                 await db.execute(select(StudioWorkflow).where(StudioWorkflow.slug == meta["slug"]))
             ).scalar_one_or_none()
             if wf is None or not wf.is_builtin:
                 continue
             stored = _safe_json_loads(wf.workflow_json, {})
-            if graph_is_executable(stored) or is_ui_workflow(stored):
-                continue
-            wf.workflow_json = json.dumps(_build_default_graph_for_workflow(meta), ensure_ascii=False)
-            changed = True
+            has_graph = graph_is_executable(stored) or is_ui_workflow(stored)
+            if meta.get("bundled_graph"):
+                if wf.bundled_digest == bundle_digest(meta["bundled_graph"], meta["param_mapping"]):
+                    continue
+                stored_mapping = _safe_json_loads(wf.param_mapping_json, {})
+                untouched = bool(wf.bundled_digest) and wf.bundled_digest == bundle_digest(
+                    stored if isinstance(stored, dict) else {},
+                    stored_mapping if isinstance(stored_mapping, dict) else {},
+                )
+                if untouched or not has_graph:
+                    self._apply_bundled_meta(wf, meta)
+                    changed = True
+            elif meta.get("graph") and not has_graph:
+                wf.workflow_json = json.dumps(_build_default_graph_for_workflow(meta), ensure_ascii=False)
+                changed = True
         if changed:
             await db.commit()
+
+    async def restore_builtin_graph(self, db: AsyncSession, wf: StudioWorkflow) -> bool:
+        """Put a built-in workflow's shipped graph (and mapping) back. False if it ships none."""
+        meta = next((m for m in builtin_workflow_metas() if m["slug"] == wf.slug), None)
+        if meta is None or not wf.is_builtin:
+            return False
+        if meta.get("bundled_graph"):
+            self._apply_bundled_meta(wf, meta)
+        elif meta.get("graph"):
+            wf.workflow_json = json.dumps(_build_default_graph_for_workflow(meta), ensure_ascii=False)
+            wf.param_mapping_json = "{}"
+        else:
+            return False
+        await db.commit()
+        return True
 
     async def seed_defaults(self, db: AsyncSession) -> None:
         # Ensure default project
@@ -880,24 +981,24 @@ class StudioService:
         existing_slugs = set(
             (await db.execute(select(StudioWorkflow.slug))).scalars().all()
         )
-        for meta in BUILTIN_WORKFLOWS:
+        for meta in builtin_workflow_metas():
             if meta["slug"] in existing_slugs:
                 continue
-            graph = _build_default_graph_for_workflow(meta)
-            db.add(
-                StudioWorkflow(
-                    slug=meta["slug"],
-                    name=meta["name"],
-                    category=meta["category"],
-                    engine_family=meta["engine_family"],
-                    description=meta["description"],
-                    workflow_json=json.dumps(graph, ensure_ascii=False),
-                    default_params_json=json.dumps(meta.get("default_params") or {}, ensure_ascii=False),
-                    lora_slots_json=json.dumps(meta.get("lora_slots") or [], ensure_ascii=False),
-                    tags_json=json.dumps(meta.get("tags") or [], ensure_ascii=False),
-                    is_builtin=True,
-                )
+            wf = StudioWorkflow(
+                slug=meta["slug"],
+                name=meta["name"],
+                category=meta["category"],
+                engine_family=meta["engine_family"],
+                description=meta["description"],
+                workflow_json=json.dumps(_build_default_graph_for_workflow(meta), ensure_ascii=False),
+                default_params_json=json.dumps(meta.get("default_params") or {}, ensure_ascii=False),
+                lora_slots_json=json.dumps(meta.get("lora_slots") or [], ensure_ascii=False),
+                tags_json=json.dumps(meta.get("tags") or [], ensure_ascii=False),
+                is_builtin=True,
             )
+            if meta.get("bundled_graph"):
+                self._apply_bundled_meta(wf, meta)
+            db.add(wf)
         await db.commit()
 
     def to_workflow_response(self, wf: StudioWorkflow) -> StudioWorkflowResponse:
@@ -909,7 +1010,9 @@ class StudioService:
         ]
         graph = _safe_json_loads(wf.workflow_json, {})
         templates = template_candidates(wf.slug)
-        if graph_is_executable(graph):
+        executable = graph_is_executable(graph)
+        mapping = parse_mapping(_safe_json_loads(wf.param_mapping_json, {}), graph) if executable else {}
+        if executable:
             graph_source = "api"
         elif is_ui_workflow(graph):
             graph_source = "editor"
@@ -925,6 +1028,8 @@ class StudioService:
             workflow_json=graph,
             graph_source=graph_source,
             comfy_templates=templates if graph_source == "comfy_template" else [],
+            param_mapping=mapping,
+            required_models=required_models(graph) if executable else [],
             default_params=_safe_json_loads(wf.default_params_json, {}),
             lora_slots=loras,
             tags=_safe_json_loads(wf.tags_json, []),
@@ -1010,7 +1115,7 @@ class StudioService:
             status=task.status,
             prompt=task.prompt,
             negative_prompt=task.negative_prompt,
-            params_snapshot={k: v for k, v in snap.items() if k != "_alignment_notes"}
+            params_snapshot={k: v for k, v in snap.items() if not k.startswith("_")}
             if isinstance(snap, dict)
             else {},
             alignment_notes=[str(n) for n in notes] if isinstance(notes, list) else [],
@@ -1072,25 +1177,52 @@ class StudioService:
         if not isinstance(base_graph, dict) or not base_graph:
             base_graph = copy.deepcopy(DEFAULT_MOCK_WORKFLOW_GRAPH)
 
-        patched_graph, _ = patch_comfyui_workflow(
-            base_graph,
-            positive_prompt=req.prompt or None,
-            negative_prompt=req.negative_prompt or None,
-            seed=aligned_params.get("seed"),
-            steps=aligned_params.get("steps"),
-            width=aligned_params.get("width"),
-            height=aligned_params.get("height"),
-            frames=aligned_params.get("frames"),
-            node_overrides=req.node_overrides,
-            extra_inputs={
-                input_name: aligned_params.get(key) for key, input_name in _EMBEDDED_EXTRA_INPUTS.items()
-            },
+        mapping = (
+            parse_mapping(_safe_json_loads(wf.param_mapping_json, {}), base_graph)
+            if graph_is_executable(base_graph)
+            else {}
         )
+        if mapping:
+            # The workflow says exactly which node inputs each parameter controls: write those and
+            # nothing else, and keep parameters it has no input for out of the recorded snapshot.
+            for key in _MAPPED_ONLY_PARAMS:
+                if key not in mapping:
+                    aligned_params.pop(key, None)
+            if req.negative_prompt.strip() and "negative_prompt" not in mapping:
+                notes.append("该工作流没有负向提示词输入，负向提示词未使用")
+            patched_graph = copy.deepcopy(base_graph)
+            apply_param_mapping(
+                patched_graph,
+                mapping,
+                {**aligned_params, "prompt": req.prompt, "negative_prompt": req.negative_prompt},
+            )
+            patched_graph, _ = patch_comfyui_workflow(patched_graph, node_overrides=req.node_overrides)
+        else:
+            patched_graph, _ = patch_comfyui_workflow(
+                base_graph,
+                positive_prompt=req.prompt or None,
+                negative_prompt=req.negative_prompt or None,
+                seed=aligned_params.get("seed"),
+                steps=aligned_params.get("steps"),
+                width=aligned_params.get("width"),
+                height=aligned_params.get("height"),
+                frames=aligned_params.get("frames"),
+                node_overrides=req.node_overrides,
+                extra_inputs={
+                    input_name: aligned_params.get(key) for key, input_name in _EMBEDDED_EXTRA_INPUTS.items()
+                },
+            )
         if aligned_params.get("loras"):
             patched_graph, _ = apply_loras_to_graph(patched_graph, aligned_params["loras"])
 
         snap_to_store = dict(aligned_params)
         snap_to_store["_alignment_notes"] = notes
+        if mapping:
+            # Media inputs are wired when the task is dispatched; remember which loaders they belong to.
+            media_targets = {key: mapping[key] for key in MEDIA_PARAMS if key in mapping}
+            snap_to_store["_mapped"] = True
+            if media_targets:
+                snap_to_store["_media_targets"] = media_targets
         if req.node_overrides:
             # Needed again when the runnable graph is only resolved at dispatch time.
             snap_to_store["node_overrides"] = dict(req.node_overrides)
@@ -1168,13 +1300,15 @@ class StudioService:
             if rt is not None and rt.status == "running":
                 if not is_mock:
                     dispatch_notes: List[str] = []
+                    graph_before = json.dumps(frozen_graph, sort_keys=True)
                     if not graph_is_executable(frozen_graph):
                         # No embedded runnable graph: use the editor-format workflow imported into
                         # Studio, or this engine's workflow file saved on the ComfyUI machine.
                         frozen_graph, dispatch_notes = await self._resolve_runnable_graph(db, rt, task, snap)
                     if isinstance(snap, dict):
                         dispatch_notes += await self._attach_reference_media(db, rt, frozen_graph, snap)
-                    if dispatch_notes:
+                        dispatch_notes += await self._adapt_graph_to_runtime(rt, frozen_graph, snap)
+                    if dispatch_notes or json.dumps(frozen_graph, sort_keys=True) != graph_before:
                         # The snapshot records exactly what was sent, and why.
                         task.frozen_graph_json = json.dumps(frozen_graph, ensure_ascii=False)
                         if isinstance(snap, dict):
@@ -1328,7 +1462,8 @@ class StudioService:
         """Upload the task's mask and reference images/videos to ComfyUI and point loaders at them."""
         asset_ids = [str(a) for a in (snap.get("reference_asset_ids") or []) if a]
         mask_id = str(snap.get("mask_asset_id") or "")
-        if not asset_ids and not mask_id:
+        is_h3 = bool(h3_video_nodes(prompt))
+        if not asset_ids and not mask_id and not is_h3:
             return []
 
         def loaders(table: Dict[str, str]) -> List[Tuple[str, str]]:
@@ -1343,10 +1478,17 @@ class StudioService:
             title = str((node.get("_meta") or {}).get("title") or "").lower()
             return node.get("class_type") == "LoadImageMask" or "mask" in title or "蒙版" in title
 
+        def mapped_first(slots: List[Tuple[str, str]], *params: str) -> List[Tuple[str, str]]:
+            """Loaders the workflow's mapping names come first, in the mapping's order."""
+            targets = snap.get("_media_targets") or {}
+            wanted = [tuple(t.split(".", 1)) for param in params for t in targets.get(param, [])]
+            ranked = [slot for target in wanted for slot in slots if slot == target]
+            return ranked + [slot for slot in slots if slot not in ranked]
+
         image_slots = loaders(_IMAGE_LOADER_INPUTS)
-        video_slots = loaders(_VIDEO_LOADER_INPUTS)
+        video_slots = mapped_first(loaders(_VIDEO_LOADER_INPUTS), "source_video")
         mask_slots = [slot for slot in image_slots if is_mask_node(slot[0])]
-        image_slots = [slot for slot in image_slots if slot not in mask_slots]
+        image_slots = mapped_first([slot for slot in image_slots if slot not in mask_slots], "image", "last_image")
         notes: List[str] = []
 
         if mask_id:
@@ -1360,15 +1502,30 @@ class StudioService:
                 prompt[node_id]["inputs"][input_name] = uploaded
                 notes.append(f"蒙版已上传并接入节点 {node_id}")
 
-        unused = 0
+        uploaded_media: List[Tuple[GalleryAsset, str]] = []
         for asset_id in asset_ids:
             asset, uploaded = await self._upload_asset(db, rt, asset_id)
             if asset is None:
                 notes.append(f"参考素材 {asset_id} 不存在，已忽略")
-                continue
-            if not uploaded:
+            elif not uploaded:
                 notes.append(f"参考素材「{asset.filename}」没有可读取的文件，已忽略")
-                continue
+            else:
+                uploaded_media.append((asset, uploaded))
+
+        if is_h3:
+            # H3 graphs take an ordered set of reference images / keyframes and, for a continuation,
+            # the previous clip: their loaders and guide nodes are built to match what was provided.
+            images = [name for asset, name in uploaded_media if asset.kind != "video"]
+            videos = [name for asset, name in uploaded_media if asset.kind == "video"]
+            return notes + wire_h3_media(
+                prompt,
+                images,
+                videos[0] if videos else None,
+                continue_frames=int(snap["guide_tail_frames"]) if snap.get("guide_tail_frames") else None,
+            )
+
+        unused = 0
+        for asset, uploaded in uploaded_media:
             slots = video_slots if asset.kind == "video" else image_slots
             if not slots:
                 unused += 1
@@ -1379,6 +1536,31 @@ class StudioService:
         if unused:
             notes.append(f"有 {unused} 个参考素材未使用：工作流里没有更多对应的加载节点")
         return notes
+
+    async def _adapt_graph_to_runtime(
+        self,
+        rt: RuntimeInstance,
+        prompt: Dict[str, Any],
+        snap: Dict[str, Any],
+    ) -> List[str]:
+        """Last adjustments that depend on the target machine: frame interpolation, and inputs
+        whose shape varies with the node versions installed there."""
+        notes: List[str] = []
+        is_h3 = bool(h3_video_nodes(prompt))
+        if is_h3 and int(snap.get("rife_fps") or 0) in (48, 60):
+            notes += apply_h3_frame_interpolation(prompt, int(snap["rife_fps"]))
+
+        classes = {str(n.get("class_type")) for n in prompt.values() if isinstance(n, dict)}
+        crf = int(snap["crf"]) if is_h3 and snap.get("crf") is not None and "SaveVideo" in classes else None
+        mapped = bool(snap.get("_mapped"))
+        if not (mapped or crf is not None or any(c.startswith("SeedVR2") for c in classes)):
+            return notes
+        try:
+            object_info = await comfyui_service.get_object_info(rt)
+        except Exception:
+            return notes  # the node definitions are only needed for optional adjustments
+        # A workflow shipped with its own graph names its node packs: say which are missing up front.
+        return notes + adapt_to_installed_nodes(prompt, object_info, crf=crf, check_missing=mapped)
 
     async def refresh_task(
         self,
@@ -1485,7 +1667,7 @@ class StudioService:
                     "workflow_slug": task.workflow_slug,
                     "prompt": task.prompt,
                     "negative_prompt": task.negative_prompt,
-                    "params": {k: v for k, v in snap.items() if k != "_alignment_notes"},
+                    "params": {k: v for k, v in snap.items() if not k.startswith("_")},
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -1513,7 +1695,7 @@ class StudioService:
             prompt=task.prompt,
             negative_prompt=task.negative_prompt,
             params_json=json.dumps(
-                {k: v for k, v in snap.items() if k != "_alignment_notes"}, ensure_ascii=False
+                {k: v for k, v in snap.items() if not k.startswith("_")}, ensure_ascii=False
             ),
             tags_json=wf.tags_json if wf else "[]",
         )
@@ -1563,7 +1745,7 @@ class StudioService:
                 prompt=task.prompt,
                 negative_prompt=task.negative_prompt,
                 params_json=json.dumps(
-                    {k: v for k, v in snap.items() if k != "_alignment_notes"}, ensure_ascii=False
+                    {k: v for k, v in snap.items() if not k.startswith("_")}, ensure_ascii=False
                 ),
                 tags_json="[]",
             )

@@ -682,12 +682,18 @@ class StudioWorkflowCreateRequest(BaseModel):
     default_params: Dict[str, Any] = Field(default_factory=dict)
     lora_slots: List[StudioLoraSlot] = Field(default_factory=list)
     tags: List[str] = Field(default_factory=list)
+    # Optional explicit parameter mapping for an API-format graph, e.g.
+    # {"prompt": "6.text", "seed": ["11.seed", "30.seed"]}. See StudioWorkflowResponse.param_mapping.
+    param_mapping: Dict[str, Any] = Field(default_factory=dict)
 
 
 class StudioWorkflowGraphUpdateRequest(BaseModel):
     """Replace a workflow's node graph: ComfyUI API format, or the editor's saved JSON."""
 
     workflow_json: Dict[str, Any]
+    # The mapping belongs to the graph: replacing the graph drops the old mapping unless a new one
+    # is sent along.
+    param_mapping: Dict[str, Any] = Field(default_factory=dict)
 
 
 class StudioWorkflowResponse(BaseModel):
@@ -709,6 +715,11 @@ class StudioWorkflowResponse(BaseModel):
     #   none           - nothing runnable yet: a workflow JSON must be imported
     graph_source: str = "none"
     comfy_templates: List[str] = Field(default_factory=list)
+    # {param: ["<node_id>.<input>", ...]}. When present, a task writes exactly these node inputs
+    # (anything else needs node_overrides); when empty, parameters are matched to inputs by name.
+    param_mapping: Dict[str, List[str]] = Field(default_factory=dict)
+    # Model files the stored graph loads: [{"folder": "loras", "name": "x.safetensors"}].
+    required_models: List[Dict[str, str]] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
 
@@ -738,6 +749,8 @@ class StudioTaskCreateRequest(BaseModel):
     grow_mask_by: Optional[int] = Field(default=None, ge=0, le=128)
     seedvr2_preset: Optional[str] = None  # full_hd | balanced | low_vram
     moss_variant: Optional[str] = None  # base | sft
+    # MiniMax H3 tail continuation: how many closing frames of the previous clip guide the new one (17k+5).
+    guide_tail_frames: Optional[int] = Field(default=None, ge=5, le=3600)
     reference_asset_ids: List[str] = Field(default_factory=list)
     mask_asset_id: Optional[str] = None
     loras: List[StudioLoraSlot] = Field(default_factory=list)

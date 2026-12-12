@@ -38,6 +38,10 @@ class Settings(BaseSettings):
     manifests_path: Path = Field(
         default_factory=lambda: _default_repo_root() / "templates" / "manifests.yaml"
     )
+    # Runnable ComfyUI workflows seeded into Studio as built-in presets (see studio_library).
+    studio_workflows_dir: Path = Field(
+        default_factory=lambda: _default_repo_root() / "templates" / "studio_workflows"
+    )
     static_dir: Path = Field(default_factory=lambda: _default_repo_root() / "backend" / "static")
     database_url: Optional[str] = None
 

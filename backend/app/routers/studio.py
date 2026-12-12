@@ -37,6 +37,7 @@ from ..schemas import (
     StudioWorkflowResponse,
 )
 from ..services.comfy_graph import graph_is_executable, is_ui_workflow
+from ..services.studio_library import parse_mapping
 from ..services.studio_service import parse_mixed_prompts, studio_service
 
 router = APIRouter(prefix="/api/studio", tags=["studio"])
@@ -136,6 +137,25 @@ async def delete_studio_project(
 # ---------- Workflow Library ----------
 
 
+def _checked_mapping(raw: Dict[str, Any], graph: Dict[str, Any]) -> Dict[str, List[str]]:
+    """Normalise a submitted parameter mapping; every target must be a node of the API-format graph."""
+    if not raw:
+        return {}
+    if not graph_is_executable(graph):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="参数映射只能配合 API 格式的节点图使用（映射里写的是该图的节点 ID）",
+        )
+    mapping = parse_mapping(raw, graph)
+    dropped = sorted(set(raw) - set(mapping))
+    if dropped:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="参数映射无效：" + "、".join(dropped) + " 指向的节点不在节点图里，写法应为「节点ID.输入名」",
+        )
+    return mapping
+
+
 @router.get("/workflows", response_model=List[StudioWorkflowResponse])
 async def list_studio_workflows(
     category: Optional[str] = Query(default=None),
@@ -176,6 +196,7 @@ async def create_or_import_studio_workflow(
         default_params_json=json.dumps(req.default_params, ensure_ascii=False),
         lora_slots_json=json.dumps([l.model_dump() for l in req.lora_slots], ensure_ascii=False),
         tags_json=json.dumps(req.tags, ensure_ascii=False),
+        param_mapping_json=json.dumps(_checked_mapping(req.param_mapping, req.workflow_json), ensure_ascii=False),
         is_builtin=False,
     )
     db.add(wf)
@@ -194,8 +215,9 @@ async def replace_studio_workflow_graph(
     """Give a workflow (built-in presets included) a runnable node graph.
 
     Accepts ComfyUI's API format or the JSON the editor saves; the latter is converted when a task
-    is dispatched. Sending an empty object removes the graph again, so a built-in preset goes back
-    to using the workflow file found on the ComfyUI machine.
+    is dispatched. Sending an empty object removes the graph again: a built-in workflow gets the
+    graph it shipped with back, or - if it ships none - goes back to using the workflow file found
+    on the ComfyUI machine.
     """
     wf = await db.get(StudioWorkflow, workflow_id)
     if wf is None:
@@ -206,7 +228,12 @@ async def replace_studio_workflow_graph(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="不是可执行的 ComfyUI 工作流：需要编辑器保存的 JSON（含 nodes 数组）或节点间有连线的 API 格式 JSON",
         )
+    if not graph and await studio_service.restore_builtin_graph(db, wf):
+        await db.refresh(wf)
+        return studio_service.to_workflow_response(wf)
     wf.workflow_json = json.dumps(graph, ensure_ascii=False)
+    # A mapping names node ids of one particular graph, so it never outlives that graph.
+    wf.param_mapping_json = json.dumps(_checked_mapping(req.param_mapping, graph), ensure_ascii=False)
     await db.commit()
     await db.refresh(wf)
     return studio_service.to_workflow_response(wf)

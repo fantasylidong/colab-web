@@ -340,6 +340,11 @@ class StudioWorkflow(Base):
     default_params_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
     lora_slots_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
     tags_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    # {param: ["<node_id>.<input>", ...]}: the node inputs each parameter controls. When set, only
+    # these inputs are written; without it parameters are matched to inputs by name.
+    param_mapping_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+    # Fingerprint of the bundled graph + mapping this row was last seeded from ("" = not bundled).
+    bundled_digest: Mapped[str] = mapped_column(String(64), default="", nullable=False)
     is_builtin: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow, onupdate=utcnow)

@@ -521,20 +521,65 @@ curl http://127.0.0.1:8000/gateway/proxy/<实例名>/api/tags \
 - **创作台**：选工作流，填提示词和参数，提交任务。可以指定项目、参考图、蒙版、LoRA。参数会按引擎的硬性要求自动对齐（例如 MiniMax H3 的分辨率取 32 的倍数、帧数取 `5+17k`），对齐情况记录在任务里。
 - **快照队列**：每个任务在提交时就把参数冻结下来，之后改工作流不影响已提交的任务。没有运行中的 ComfyUI 时任务保留在队列里，开机后点「派发执行」。
 - **离线图库**：浏览、收藏、归档到项目、打包下载（附带每个作品的参数 JSON）。不开机也能用。
-- **工作流库**：内置预设和你导入的工作流。
+- **工作流库**：内置工作流和你导入的工作流。每张卡片标明节点图来源，自带节点图的还会列出它要加载的模型文件。
 
 另外还有几个辅助工具：把一大段分镜文本或 WebUI 参数文本批量解析成多个任务的**分镜解析器**、**MOSS 排版器**、**蒙版编辑器**。
+
+#### 内置工作流
+
+内置工作流分两类。
+
+**引擎预设**（10 个）只存参数预设，节点图在派发时从那台 ComfyUI 上取（下一小节）；其中 `sdxl-inpaint` 例外，它自带一张只用核心节点的图。
+
+**自带节点图的工作流**（31 个）来自 [Drawing Studio](https://github.com/TizenryA/drawing-studio-release)，每个都带完整的 API 格式节点图，不依赖 ComfyUI 上的模板文件，只要模型文件和节点包齐全就能直接跑：
+
+| 引擎 | 工作流 | 说明 |
+| --- | --- | --- |
+| MiniMax H3 参考图 / 文生 | `h3-studio-fast8-mystic-v5`、`h3-studio-hq20-mystic-v5`、`h3-studio-refine8-mystic-v5`（各有 `-int8` 版），`h3-full-mystic-v5-reference`、`h3-full-mystic-v5-text` | 8 步 Turbo、20 步高画质、8 步 + 1.2× 潜空间精修；BF16 全量底模或 INT8 裁剪底模 |
+| MiniMax H3 多关键帧 | `h3-fl2va-keyframes-{8step,hq20}-{bf16,int8}` | 1 张图是首帧，2 张是首尾帧，3～9 张沿时间轴均匀锚定 |
+| MiniMax H3 尾段续写 | `h3-fl2va-continue-{8step,hq20}-{bf16,int8}` | 取上一段视频末尾 5 / 22 / 39 帧衔接运动和声音，可再加图片指定后续走向 |
+| MOSS Image | `moss-base`、`moss-sft`、`krea2-moss-dual`、`moss-civitai-*`（6 个 LoRA 配方） | Base / SFT 通用配置；Krea2 Turbo 构图 + MOSS 重绘的双采 |
+| Anima | `anima-base`、`hsr-style-3066017`、`hsr-style-3069004`、`pack-anima-seedvr2` | 基础文生图、画风 LoRA 配方、出图后接 SeedVR2 精修 |
+| Illustrious (SDXL) | `hsr-style-1852115`、`pack-illustrious-seedvr2` | 同上 |
+
+这些工作流各带一份**参数映射**，写明每个参数控制哪些节点输入，例如双采工作流的 `steps` 只写第二段采样器、`seed` 同时写两段。提交任务时只改映射里列出的输入，映射里没有的参数（比如 H3 没有 CFG 和负向提示词）不会被套用，任务记录里会注明。其余节点用 `node_overrides` 改。
+
+参考素材在创作台按加入顺序使用（图库里点「加入参考」，最多 9 个）：
+
+- **H3 参考图**：依次接成 `<Picture 1>`～`<Picture 9>`；一张都不给就按纯文生视频执行。
+- **H3 多关键帧**：按上表的规则自动算出每张图锚定的帧号，记录在任务里。
+- **H3 尾段续写**：需要一段视频（上一段成片）作为参考素材，重叠帧数在创作台选；没给视频时任务直接失败并说明原因。
+- 「RIFE 补帧」选 48fps 时，会在合成前插入 2× 补帧节点（需要 ComfyUI-Frame-Interpolation 节点包）；「CRF 画质」在那台 ComfyUI 的 `SaveVideo` 支持重新编码时生效。
+
+LoRA 槽位按节点对应：工作流自带的 LoRA 可以换文件、调权重或关掉；额外添加的 LoRA 会接进模型链路（接在已有 LoRA 之后，没有 LoRA 时接在模型加载节点之后；双采工作流接在 MOSS 那一支上）。
+
+派发前会用那台 ComfyUI 的节点定义检查一遍：缺节点包时任务直接失败并列出缺的节点；SeedVR2 节点的参数会按已安装的版本调整。
+
+上游发新版后，可以把它的工作流重新同步进来：
+
+```bash
+git clone --depth 1 https://github.com/TizenryA/drawing-studio-release /tmp/drawing-studio
+python3 templates/studio_workflows/sync.py /tmp/drawing-studio
+```
+
+重启后，没被你改过节点图的内置工作流会自动更新；你替换过节点图的保持不变。想恢复某个内置工作流出厂的节点图，在「导入节点图」里提交空对象 `{}`。
+
+导入自己的 API 格式工作流时也可以带上映射（`POST /api/studio/workflows` 的 `param_mapping` 字段），写法是「节点编号.输入名」，一个参数可以对应多个输入：
+
+```json
+{"param_mapping": {"prompt": "6.text", "steps": "30.steps", "seed": ["11.seed", "30.seed"]}}
+```
 
 #### 工作流在真实 ComfyUI 上怎么跑
 
 任务派发到真实 ComfyUI 时，按以下顺序取得可执行的节点图，取到即止：
 
-1. **工作流自带的节点图**。在「工作流库」里点某个工作流的「导入节点图」，粘贴 ComfyUI 编辑器「保存」的 JSON，或「导出 (API)」的 JSON，两种都可以。
+1. **工作流自带的节点图**。上一小节那 31 个工作流属于这一类。其他工作流可以在「工作流库」里点「导入节点图」，粘贴 ComfyUI 编辑器「保存」的 JSON，或「导出 (API)」的 JSON，两种都可以。
 2. **那台 ComfyUI 上已保存的工作流文件**。视频工作站笔记会把官方模板同步到 ComfyUI 的工作流目录，并按已下载的模型改好文件名，所以优先用它。
 3. **ComfyUI 自带的官方模板**。
 4. **已安装节点包自带的示例工作流**。
 
-内置工作流与它们要找的工作流：
+引擎预设与它们要找的工作流：
 
 | 内置工作流 | 已保存的文件名（第 2 步） | 官方模板 / 节点包示例（第 3、4 步） |
 | --- | --- | --- |
@@ -551,7 +596,7 @@ curl http://127.0.0.1:8000/gateway/proxy/<实例名>/api/tags \
 
 `sdxl-inpaint` 的内置节点图默认加载 `sd_xl_base_1.0.safetensors`。用别的模型时，在任务里加 `"node_overrides": {"1.ckpt_name": "你的模型.safetensors"}`。官方模板里写的是模板默认的模型文件名，和你下载的不一致时，ComfyUI 会报出是哪个节点缺哪个文件。
 
-「工作流库」里每张卡片都会标明它的节点图来源。编辑器格式的工作流（包括子图、旁路和静音节点）会在派发时按那台 ComfyUI 的节点定义转换成可执行格式，然后自动填入任务参数：
+「工作流库」里每张卡片都会标明它的节点图来源。编辑器格式的工作流（包括子图、旁路和静音节点）会在派发时按那台 ComfyUI 的节点定义转换成可执行格式。没有参数映射的工作流，任务参数按下表自动填入：
 
 | 参数 | 填入方式 |
 | --- | --- |
@@ -787,6 +832,8 @@ cd ../backend && python -m pytest
 - 工作站笔记都已在真实的 Colab T4 上实跑验证（开机、安装、经网关调用、执行动作、关机），但上游项目更新后安装命令可能失效。默认安装的是各项目最新版，需要稳定时请在笔记参数里固定版本号。
 - Kokoro 的中文音色可用但自然度一般（实测把“很好”听写成“热闹”），对中文音质要求高时建议用 Xinference 部署 IndexTTS2、CosyVoice 等中文语音模型。
 - 编辑器格式工作流的转换依赖那台 ComfyUI 的节点定义。节点包如果用了非标准的自定义控件，转换出的参数可能错位；这时 ComfyUI 会报出具体节点，改用「导出 (API)」的 JSON 导入即可。
+- 自带节点图的 31 个工作流按上游的模型文件名加载模型（每张卡片里有清单）。本项目不负责下载这些模型，文件名不一致时用 `node_overrides` 改，或直接替换节点图。它们目前只在模拟模式和测试里验证过参数写入与素材接线，还没有在真实 ComfyUI 上逐个出过图。
+- 「RIFE 补帧」只做 2×（48fps）；选 60fps 时也按 48fps 处理，并在任务记录里说明。
 - Google Colab 付费 CU 余额和当前消耗速率可按账户手动查询；它不包含免费版的动态使用限制，也不替代账单。本项目记录的运行消耗仍按费率表估算。
 
 ---
@@ -802,7 +849,8 @@ colab-web/
 ├── notebooks/                  # 内置部署笔记本（由 templates/station 生成）
 ├── templates/
 │   ├── manifests.yaml          # 笔记元信息、能力标签、启动单元、动作、显卡费率
-│   └── station/                # 工作站笔记源码、共用辅助库、鉴权代理、生成脚本
+│   ├── station/                # 工作站笔记源码、共用辅助库、鉴权代理、生成脚本
+│   └── studio_workflows/       # 自带节点图的内置工作流（来自 Drawing Studio）与同步脚本
 ├── frontend/                   # React + TypeScript + Vite + Tailwind
 └── backend/
     ├── requirements.txt
@@ -822,6 +870,7 @@ colab-web/
 ## 开源协议与免责声明
 
 - 本项目采用 **[GNU Affero General Public License v3.0 (AGPL-3.0)](./LICENSE)** 发布。基于本项目提供网络服务的修改版本，需要按该协议公开对应的源代码。
+- `templates/studio_workflows/` 下的工作流来自 [Drawing Studio](https://github.com/TizenryA/drawing-studio-release)（AGPL-3.0），所同步的上游版本记录在该目录的 `SOURCE` 文件里。H3 多关键帧、尾段续写和额外 LoRA 串接的做法也参照了该项目。
 - 本项目是独立的开源管理工具，与 Google LLC、Google Colaboratory、Cloudflare, Inc. 没有官方关联。
 - 请遵守 [Google Colab 服务条款](https://research.google.com/colaboratory/faq.html)和所在地区的法律法规，合理使用自己订阅的算力，不要用于滥用、挖矿或未经授权的用途。
 - 生产环境请设置强密码和固定的 `MASTER_KEY`。

@@ -86,6 +86,20 @@ async def init_db() -> None:
                         "ALTER TABLE runtime_instances ADD COLUMN min_vram_gb INTEGER NOT NULL DEFAULT 0"
                     )
                 )
+            wf_res = await conn.execute(text("PRAGMA table_info(studio_workflows)"))
+            wf_cols = {row[1] for row in wf_res.fetchall()}
+            if "param_mapping_json" not in wf_cols:
+                await conn.execute(
+                    text(
+                        "ALTER TABLE studio_workflows ADD COLUMN param_mapping_json TEXT NOT NULL DEFAULT '{}'"
+                    )
+                )
+            if "bundled_digest" not in wf_cols:
+                await conn.execute(
+                    text(
+                        "ALTER TABLE studio_workflows ADD COLUMN bundled_digest TEXT NOT NULL DEFAULT ''"
+                    )
+                )
 
 
 async def close_db() -> None:

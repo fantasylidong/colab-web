@@ -57,7 +57,8 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     await init_db()
     await _seed_default_admin()
     async with get_session_factory()() as db:
-        await studio_service.seed_defaults(db)
+        # Seeds a fresh database and brings an existing one up to date with this version's built-ins.
+        await studio_service.sync_builtin_workflows(db)
     orchestrator.start_watchdog()
     try:
         yield

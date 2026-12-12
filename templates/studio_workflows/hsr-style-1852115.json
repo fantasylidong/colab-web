@@ -1,0 +1,120 @@
+{
+  "id": "hsr-style-1852115",
+  "name": "崩铁·官方立绘画风（Illustrious）",
+  "mode": "custom",
+  "workflow": {
+    "1": {
+      "class_type": "CheckpointLoaderSimple",
+      "inputs": {
+        "ckpt_name": "wai_illustrious_sdxl_v17.safetensors"
+      }
+    },
+    "2": {
+      "class_type": "LoraLoader",
+      "inputs": {
+        "lora_name": "illustrious_hsr_official_art.safetensors",
+        "strength_model": 1.0,
+        "strength_clip": 1.0,
+        "model": [
+          "1",
+          0
+        ],
+        "clip": [
+          "1",
+          1
+        ]
+      }
+    },
+    "3": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": "1girl, adult woman, himeko (honkai: star rail), long red hair, golden eyes, white coat, black dress, fully clothed, sitting by a train window, holding a coffee cup, starry sky, soft light, calm expression",
+        "clip": [
+          "2",
+          1
+        ]
+      }
+    },
+    "4": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": "worst quality, low quality, blurry, bad anatomy, bad hands, extra fingers, extra limbs, text, watermark, logo, border",
+        "clip": [
+          "2",
+          1
+        ]
+      }
+    },
+    "5": {
+      "class_type": "EmptyLatentImage",
+      "inputs": {
+        "width": 832,
+        "height": 1216,
+        "batch_size": 1
+      }
+    },
+    "6": {
+      "class_type": "KSampler",
+      "inputs": {
+        "model": [
+          "2",
+          0
+        ],
+        "positive": [
+          "3",
+          0
+        ],
+        "negative": [
+          "4",
+          0
+        ],
+        "latent_image": [
+          "5",
+          0
+        ],
+        "seed": 20261115,
+        "steps": 28,
+        "cfg": 5.5,
+        "sampler_name": "euler_ancestral",
+        "scheduler": "normal",
+        "denoise": 1.0
+      }
+    },
+    "7": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": [
+          "6",
+          0
+        ],
+        "vae": [
+          "1",
+          2
+        ]
+      }
+    },
+    "8": {
+      "class_type": "SaveImage",
+      "inputs": {
+        "images": [
+          "7",
+          0
+        ],
+        "filename_prefix": "Studio/HSR_Official_Illustrious"
+      }
+    }
+  },
+  "mapping": {
+    "prompt": "3.text",
+    "negative_prompt": "4.text",
+    "seed": "6.seed",
+    "steps": "6.steps",
+    "cfg": "6.cfg",
+    "sampler": "6.sampler_name",
+    "scheduler": "6.scheduler",
+    "width": "5.width",
+    "height": "5.height",
+    "batch_size": "5.batch_size"
+  },
+  "import_notes": "崩铁通用画风；来源：https://civitai.com/models/1636274。底模、编码器、VAE、LoRA、采样、解码、保存已连接。"
+}

@@ -1,0 +1,160 @@
+{
+  "id": "anima-base",
+  "name": "Anima Base 基础文生图",
+  "mode": "custom",
+  "workflow": {
+    "1": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "anima-base-v1.0.safetensors",
+        "weight_dtype": "default"
+      },
+      "_meta": {
+        "title": "ANIMA • Anima Base v1.0"
+      }
+    },
+    "2": {
+      "class_type": "CLIPLoader",
+      "inputs": {
+        "clip_name": "qwen_3_06b_base.safetensors",
+        "type": "qwen_image",
+        "device": "default"
+      },
+      "_meta": {
+        "title": "ANIMA • Qwen 0.6B text encoder"
+      }
+    },
+    "3": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "qwen_image_vae.safetensors"
+      },
+      "_meta": {
+        "title": "ANIMA • Qwen Image VAE"
+      }
+    },
+    "4": {
+      "class_type": "ModelSamplingAuraFlow",
+      "inputs": {
+        "model": [
+          "1",
+          0
+        ],
+        "shift": 3.0
+      },
+      "_meta": {
+        "title": "Anima sampling shift 3"
+      }
+    },
+    "5": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": "1girl, delicate anime illustration, silver hair, expressive eyes, soft sunlight in a quiet garden, detailed clothing, serene atmosphere, masterpiece, best quality",
+        "clip": [
+          "2",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "正向提示词"
+      }
+    },
+    "6": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": "worst quality, low quality, blurry, bad anatomy, bad hands, extra fingers, extra limbs, deformed face, text, watermark, logo",
+        "clip": [
+          "2",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "负向提示词"
+      }
+    },
+    "7": {
+      "class_type": "EmptySD3LatentImage",
+      "inputs": {
+        "width": 832,
+        "height": 1216,
+        "batch_size": 1
+      },
+      "_meta": {
+        "title": "Anima 16ch / 832×1216"
+      }
+    },
+    "8": {
+      "class_type": "KSampler",
+      "inputs": {
+        "model": [
+          "4",
+          0
+        ],
+        "positive": [
+          "5",
+          0
+        ],
+        "negative": [
+          "6",
+          0
+        ],
+        "latent_image": [
+          "7",
+          0
+        ],
+        "seed": 42,
+        "steps": 30,
+        "cfg": 4.5,
+        "sampler_name": "er_sde",
+        "scheduler": "sgm_uniform",
+        "denoise": 1.0
+      },
+      "_meta": {
+        "title": "Anima • 30 steps • CFG 4.5"
+      }
+    },
+    "9": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": [
+          "8",
+          0
+        ],
+        "vae": [
+          "3",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "Anima VAE 解码"
+      }
+    },
+    "10": {
+      "class_type": "SaveImage",
+      "inputs": {
+        "images": [
+          "9",
+          0
+        ],
+        "filename_prefix": "Studio/Anima_Base"
+      },
+      "_meta": {
+        "title": "保存图像"
+      }
+    }
+  },
+  "mapping": {
+    "prompt": "5.text",
+    "negative_prompt": "6.text",
+    "seed": "8.seed",
+    "steps": "8.steps",
+    "cfg": "8.cfg",
+    "sampler": "8.sampler_name",
+    "scheduler": "8.scheduler",
+    "width": "7.width",
+    "height": "7.height",
+    "batch_size": "7.batch_size",
+    "shift": "4.shift"
+  },
+  "import_notes": "Anima Base 基础文生图预设：默认使用 diffusion_models/anima-base-v1.0.safetensors、text_encoders/qwen_3_06b_base.safetensors 与 vae/qwen_image_vae.safetensors，推荐 Shift 3.0、Steps 30（使用 turbo LoRA 时可降至 8~12 步）、CFG 4.5、er_sde / sgm_uniform。可在面板自由挂载任意 Anima LoRA（如 anima-turbo-lora-v0.2.safetensors、anima-highres-aesthetic-boost.safetensors 或 Civitai 画风 LoRA）。"
+}

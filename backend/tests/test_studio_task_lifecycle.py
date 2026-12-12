@@ -381,8 +381,11 @@ async def test_workflow_graph_source_and_replacement(
     wan = workflows["wan22-t2v-14b"]
     assert wan["graph_source"] == "comfy_template"
     assert wan["comfy_templates"][0] == "01_Wan2.2_14B_T2V_PRO6000.json"
-    # Every built-in preset now has somewhere to get a runnable graph from.
-    assert {slug: w["graph_source"] for slug, w in workflows.items()} == {
+    # Every built-in preset now has somewhere to get a runnable graph from; the workflows bundled
+    # under templates/studio_workflows all ship theirs.
+    bundled = {slug for slug, w in workflows.items() if "Drawing Studio" in w["tags"]}
+    assert bundled and all(workflows[slug]["graph_source"] == "api" for slug in bundled)
+    assert {slug: w["graph_source"] for slug, w in workflows.items() if slug not in bundled} == {
         "minimax-h3-fl2va-t2v": "comfy_template",
         "minimax-h3-ref2va": "comfy_template",
         "minimax-h3-continue": "comfy_template",

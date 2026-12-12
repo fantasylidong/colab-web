@@ -65,6 +65,8 @@ const ASPECT_RATIOS: Array<{ id: string; label: string; rw: number; rh: number }
   { id: '9:16', label: '9:16', rw: 9, rh: 16 },
 ];
 
+const MAX_REFERENCE_ASSETS = 9;
+
 const CATEGORY_LABELS: Record<string, string> = {
   video: '视频生成',
   image: '图像 / 排版',
@@ -122,7 +124,9 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
   const [loras, setLoras] = useState<StudioLoraSlot[]>([]);
   const [newLoraName, setNewLoraName] = useState('');
   const [maskAsset, setMaskAsset] = useState<GalleryAssetResponse | null>(null);
-  const [referenceAsset, setReferenceAsset] = useState<GalleryAssetResponse | null>(null);
+  // Ordered: H3 workflows read them as reference images 1..9, or as keyframes along the timeline.
+  const [referenceAssets, setReferenceAssets] = useState<GalleryAssetResponse[]>([]);
+  const [guideTailFrames, setGuideTailFrames] = useState(5);
   const [submitting, setSubmitting] = useState(false);
 
   // Modals
@@ -205,7 +209,15 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
     if (typeof d.frames === 'number') setFrames(d.frames);
     if (typeof d.denoise === 'number') setDenoise(d.denoise);
     if (typeof d.grow_mask_by === 'number') setGrowMaskBy(d.grow_mask_by);
+    if (d.moss_variant === 'base' || d.moss_variant === 'sft') setMossVariant(d.moss_variant);
+    setGuideTailFrames(typeof d.guide_tail_frames === 'number' ? d.guide_tail_frames : 5);
     setLoras(wf.lora_slots ?? []);
+  };
+
+  const addReferenceAsset = (asset: GalleryAssetResponse) => {
+    setReferenceAssets((prev) =>
+      prev.some((a) => a.id === asset.id) ? prev : [...prev, asset].slice(0, MAX_REFERENCE_ASSETS)
+    );
   };
 
   const handleSubmitTask = async (e: React.FormEvent) => {
@@ -238,7 +250,8 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
         seedvr2_preset: selectedWorkflow.engine_family === 'seedvr2' ? seedvr2Preset : undefined,
         denoise: selectedWorkflow.category === 'inpaint' ? denoise : undefined,
         grow_mask_by: selectedWorkflow.category === 'inpaint' ? growMaskBy : undefined,
-        reference_asset_ids: referenceAsset ? [referenceAsset.id] : [],
+        guide_tail_frames: isContinuation ? guideTailFrames : undefined,
+        reference_asset_ids: referenceAssets.map((a) => a.id),
         mask_asset_id: maskAsset?.id ?? null,
         loras,
         auto_dispatch: true,
@@ -273,7 +286,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
     if (typeof p.seed === 'number') setSeed(String(p.seed));
     if (typeof p.frames === 'number') setFrames(p.frames);
     if (overrideWorkflowSlug) {
-      setReferenceAsset(asset);
+      setReferenceAssets([asset]);
     }
     setSubTab('compose');
     toast.success(
@@ -400,6 +413,11 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
 
   const isH3 = selectedWorkflow?.engine_family === 'minimax_h3';
   const isMoss = selectedWorkflow?.engine_family === 'moss';
+  // A workflow that ships its own graph and mapping says exactly which inputs a task may set.
+  const mapping = selectedWorkflow?.param_mapping ?? {};
+  const isMapped = Object.keys(mapping).length > 0;
+  const isContinuation =
+    isH3 && (Boolean(mapping.source_video) || selectedWorkflow?.slug === 'minimax-h3-continue');
   const isSeedVR2 = selectedWorkflow?.engine_family === 'seedvr2';
   const alignedH3Frames = alignH3FramesPreview(frames);
 
@@ -565,16 +583,23 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
               </div>
 
               {/* Attached reference / mask indicators */}
-              {(referenceAsset || maskAsset) && (
+              {(referenceAssets.length > 0 || maskAsset) && (
                 <div className="flex flex-wrap gap-2 pt-1 text-xs">
-                  {referenceAsset && (
-                    <span className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/35 bg-cyan-500/10 px-2.5 py-1 text-cyan-200">
-                      参考素材: {referenceAsset.filename}
-                      <button type="button" onClick={() => setReferenceAsset(null)}>
+                  {referenceAssets.map((asset, index) => (
+                    <span
+                      key={asset.id}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/35 bg-cyan-500/10 px-2.5 py-1 text-cyan-200"
+                    >
+                      参考素材 {referenceAssets.length > 1 ? `#${index + 1}` : ''}: {asset.filename}
+                      <button
+                        type="button"
+                        aria-label={`移除参考素材 ${asset.filename}`}
+                        onClick={() => setReferenceAssets((prev) => prev.filter((a) => a.id !== asset.id))}
+                      >
                         <X className="h-3 w-3" />
                       </button>
                     </span>
-                  )}
+                  ))}
                   {maskAsset && (
                     <span className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1 text-rose-200">
                       局部蒙版: {maskAsset.filename} (denoise {denoise})
@@ -820,14 +845,61 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
                       />
                     </div>
                   </div>
+                  {isContinuation && (
+                    <div className="grid grid-cols-3 gap-2">
+                      <div>
+                        <label className="field-label">续写重叠帧 (5+17k)</label>
+                        <select
+                          value={guideTailFrames}
+                          onChange={(e) => setGuideTailFrames(parseInt(e.target.value, 10))}
+                          className="console-select py-1 text-xs"
+                        >
+                          {[5, 22, 39].map((n) => (
+                            <option key={n} value={n}>
+                              {n} 帧 ≈ {(n / 24).toFixed(2)}s
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <p className="col-span-2 self-end text-[11px] text-cyan-100/80">
+                        在图库对上一段视频点「加入参考」。取它末尾这些帧衔接运动与声音；再加入图片可指定后续走向。
+                      </p>
+                    </div>
+                  )}
+                  {isMapped && !isContinuation && (
+                    <p className="text-[11px] text-cyan-100/80">
+                      {mapping.image
+                        ? '参考素材按加入顺序使用（最多 9 张）：参考图工作流对应 <Picture 1..9>；关键帧工作流 1 张为首帧、2 张为首尾帧、3 张以上沿时间轴均匀锚定。'
+                        : '该工作流为纯文生视频，不读取参考素材。'}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {isMapped && !isMoss && mapping.shift && (
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                  <div>
+                    <label className="field-label">Shift</label>
+                    <input
+                      type="number"
+                      step={0.1}
+                      value={shift}
+                      onChange={(e) => setShift(parseFloat(e.target.value) || 3.0)}
+                      className="console-input font-mono text-xs"
+                    />
+                  </div>
                 </div>
               )}
 
               {isMoss && (
                 <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 space-y-2.5 text-xs">
                   <div className="flex items-center justify-between">
-                    <span className="font-medium text-amber-200">MOSS 变体快捷切换</span>
-                    <div className="inline-flex rounded-lg border border-amber-500/30 bg-well p-0.5 text-[11px]">
+                    <span className="font-medium text-amber-200">
+                      {isMapped ? `MOSS ${mossVariant === 'base' ? 'Base' : 'SFT'}（由该工作流的节点图固定）` : 'MOSS 变体快捷切换'}
+                    </span>
+                    <div
+                      className={`rounded-lg border border-amber-500/30 bg-well p-0.5 text-[11px] ${isMapped ? 'hidden' : 'inline-flex'}`}
+                    >
                       <button
                         type="button"
                         onClick={() => {
@@ -1293,12 +1365,24 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
                         <button
                           type="button"
                           onClick={() => {
-                            setReferenceAsset(asset);
+                            setReferenceAssets([asset]);
                             setMaskOpen(true);
                           }}
                           className="btn-secondary px-2 py-1 text-[11px]"
                         >
                           <Brush className="h-3 w-3 text-rose-400" /> 蒙版修复
+                        </button>
+                        <button
+                          type="button"
+                          title="按点击顺序加入创作台的参考素材：H3 参考图 / 关键帧最多 9 张，续写选上一段视频"
+                          disabled={referenceAssets.some((a) => a.id === asset.id)}
+                          onClick={() => {
+                            addReferenceAsset(asset);
+                            toast.success(`已加入参考素材：${asset.filename}`);
+                          }}
+                          className="btn-secondary px-2 py-1 text-[11px] disabled:opacity-50"
+                        >
+                          <Plus className="h-3 w-3 text-cyan-400" /> 加入参考
                         </button>
                         <button
                           type="button"
@@ -1342,7 +1426,9 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
         <div className="space-y-4">
           <div className="flex items-center justify-between">
             <p className="text-xs text-slate-400">
-              内置 10 套旗舰视频/图像/精修工作流，同时支持导入任意 ComfyUI API Format JSON 扩展。
+              内置 {workflows.filter((w) => w.is_builtin).length} 套工作流：引擎预设在运行时读取 ComfyUI 上的官方模板，
+              其余自带可直接执行的节点图（含 Drawing Studio 的 MiniMax H3 / MOSS / Anima / Illustrious 配方）；也可导入任意
+              ComfyUI 工作流 JSON。
             </p>
             <button
               type="button"
@@ -1378,6 +1464,20 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
                       <span className="text-amber-300/90">节点图：尚未导入，接真实 ComfyUI 前需先导入工作流 JSON</span>
                     )}
                   </p>
+                  {(wf.required_models?.length ?? 0) > 0 && (
+                    <details className="text-[11px] text-slate-500">
+                      <summary className="cursor-pointer select-none hover:text-slate-300">
+                        需要 {wf.required_models!.length} 个模型文件（放进 ComfyUI 的 models/ 对应目录）
+                      </summary>
+                      <ul className="mt-1 space-y-0.5 font-mono text-[10.5px] text-slate-400">
+                        {wf.required_models!.map((m) => (
+                          <li key={`${m.folder}/${m.name}`} className="break-all">
+                            {m.folder}/{m.name}
+                          </li>
+                        ))}
+                      </ul>
+                    </details>
+                  )}
                   <div className="flex flex-wrap gap-1 pt-1">
                     {wf.tags.map((t) => (
                       <span
@@ -1466,7 +1566,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
       <MaskEditorModal
         open={maskOpen}
         onClose={() => setMaskOpen(false)}
-        sourceAsset={referenceAsset}
+        sourceAsset={referenceAssets[0] ?? null}
         projectId={projectId || null}
         onMaskSaved={(savedMask, gm, dn) => {
           setMaskAsset(savedMask);

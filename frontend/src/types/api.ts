@@ -723,6 +723,8 @@ export interface StudioWorkflowCreateRequest {
   default_params?: Record<string, unknown>;
   lora_slots?: StudioLoraSlot[];
   tags?: string[];
+  /** Which node inputs each parameter controls, e.g. `{ steps: "30.steps", seed: ["11.seed", "30.seed"] }`. */
+  param_mapping?: Record<string, unknown>;
 }
 
 export interface StudioWorkflowResponse {
@@ -740,6 +742,10 @@ export interface StudioWorkflowResponse {
   /** Where the runnable node graph comes from on a real ComfyUI. */
   graph_source?: 'api' | 'editor' | 'comfy_template' | 'none';
   comfy_templates?: string[];
+  /** `{ param: ["<node_id>.<input>"] }`: when present, a task writes exactly these node inputs. */
+  param_mapping?: Record<string, string[]>;
+  /** Model files the stored graph loads, with the ComfyUI models/ sub-folder each belongs in. */
+  required_models?: { folder: string; name: string }[];
   created_at: string;
   updated_at: string;
 }
@@ -769,6 +775,8 @@ export interface StudioTaskCreateRequest {
   grow_mask_by?: number;
   seedvr2_preset?: string;
   moss_variant?: string;
+  /** MiniMax H3 continuation: closing frames of the previous clip that guide the new one (17k+5). */
+  guide_tail_frames?: number;
   reference_asset_ids?: string[];
   mask_asset_id?: string | null;
   loras?: StudioLoraSlot[];

@@ -280,7 +280,12 @@ MCP_TOOLS_CATALOG: List[Dict[str, Any]] = [
     {
         "name": "studio_list_workflows",
         "scope": "read",
-        "description": "List built-in and imported Studio workflows (MiniMax H3, Wan 2.2, LTX-2.5, Hunyuan 1.5, MOSS, SDXL Inpaint, SeedVR2).",
+        "description": (
+            "List built-in and imported Studio workflows (MiniMax H3, Wan 2.2, LTX-2.5, Hunyuan 1.5, MOSS, Anima, "
+            "Illustrious, SDXL Inpaint, SeedVR2). Each entry says where its runnable graph comes from (graph_source), "
+            "its default parameters, the parameters it accepts (mapped_params, when the workflow ships its own graph) "
+            "and the model files that graph loads (required_models)."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -321,6 +326,23 @@ MCP_TOOLS_CATALOG: List[Dict[str, Any]] = [
                 "frames": {"type": "integer"},
                 "moss_variant": {"type": "string", "enum": ["base", "sft"]},
                 "seedvr2_preset": {"type": "string", "enum": ["full_hd", "balanced", "low_vram"]},
+                "reference_asset_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "Gallery asset IDs, in order. MiniMax H3: up to 9 reference images, or keyframes "
+                        "(1 = first frame, 2 = first + last, 3+ spread along the timeline); a continuation "
+                        "workflow takes the previous clip (a video asset), optionally followed by target images."
+                    ),
+                },
+                "guide_tail_frames": {
+                    "type": "integer",
+                    "description": "H3 continuation: closing frames of the previous clip to carry over (5, 22, 39...).",
+                },
+                "node_overrides": {
+                    "type": "object",
+                    "description": "Explicit node inputs, e.g. {\"20.ref_image_size\": \"max\"}.",
+                },
             },
         },
     },
@@ -747,7 +769,7 @@ async def _dispatch_tool(
         stmt = select(StudioWorkflow).order_by(StudioWorkflow.is_builtin.desc(), StudioWorkflow.created_at.asc())
         if args.get("category"):
             stmt = stmt.where(StudioWorkflow.category == str(args["category"]))
-        wfs = (await db.execute(stmt)).scalars().all()
+        wfs = [studio_service.to_workflow_response(w) for w in (await db.execute(stmt)).scalars().all()]
         return [
             {
                 "slug": w.slug,
@@ -756,6 +778,11 @@ async def _dispatch_tool(
                 "engine_family": w.engine_family,
                 "description": w.description,
                 "is_builtin": w.is_builtin,
+                "graph_source": w.graph_source,
+                "default_params": w.default_params,
+                "mapped_params": sorted(w.param_mapping),
+                "required_models": w.required_models,
+                "tags": w.tags,
             }
             for w in wfs
         ]
@@ -784,6 +811,9 @@ async def _dispatch_tool(
             frames=args.get("frames"),
             moss_variant=args.get("moss_variant"),
             seedvr2_preset=args.get("seedvr2_preset"),
+            reference_asset_ids=[str(a) for a in (args.get("reference_asset_ids") or [])],
+            guide_tail_frames=args.get("guide_tail_frames"),
+            node_overrides=dict(args.get("node_overrides") or {}),
             auto_dispatch=True,
         )
         task = await studio_service.create_snapshot_task(db, req_model)
