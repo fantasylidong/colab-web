@@ -31,7 +31,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1
 
 # System packages + official cloudflared binary (amd64 / arm64)
-RUN apt-get update && \
+# A single dropped package download through a proxy should not fail the whole build.
+RUN echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80-retries && \
+    apt-get update && \
     apt-get install -y --no-install-recommends \
         ffmpeg \
         openssh-client \
