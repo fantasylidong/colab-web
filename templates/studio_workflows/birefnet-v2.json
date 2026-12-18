@@ -1,0 +1,75 @@
+{
+  "id": "birefnet-v2",
+  "name": "BiRefNet V2 · 透明抠图",
+  "source": "colab-web",
+  "engine_family": "birefnet",
+  "category": "image",
+  "workflow": {
+    "1": {
+      "class_type": "LoadBackgroundRemovalModel",
+      "inputs": {
+        "bg_removal_name": "birefnet_v2_dis5k_bf16.safetensors"
+      }
+    },
+    "2": {
+      "class_type": "LoadImage",
+      "inputs": {
+        "image": ""
+      }
+    },
+    "3": {
+      "class_type": "RemoveBackground",
+      "inputs": {
+        "bg_removal_model": [
+          "1",
+          0
+        ],
+        "image": [
+          "2",
+          0
+        ],
+        "resolution": 1024
+      }
+    },
+    "4": {
+      "class_type": "InvertMask",
+      "inputs": {
+        "mask": [
+          "3",
+          0
+        ]
+      }
+    },
+    "5": {
+      "class_type": "JoinImageWithAlpha",
+      "inputs": {
+        "image": [
+          "2",
+          0
+        ],
+        "alpha": [
+          "4",
+          0
+        ]
+      }
+    },
+    "99": {
+      "class_type": "SaveImage",
+      "inputs": {
+        "images": [
+          "5",
+          0
+        ],
+        "filename_prefix": "Studio"
+      }
+    }
+  },
+  "mapping": {
+    "image": "2.image"
+  },
+  "defaults": {},
+  "downloads": {
+    "background_removal/birefnet_v2_dis5k_bf16.safetensors": "https://huggingface.co/Comfy-Org/BiRefNet-v2/resolve/main/background_removal/birefnet_v2_dis5k_bf16.safetensors"
+  },
+  "import_notes": "输入一张图片，输出带透明通道的 PNG。"
+}

@@ -33,6 +33,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # System packages + official cloudflared binary (amd64 / arm64)
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
+        ffmpeg \
         openssh-client \
         curl \
         ca-certificates \

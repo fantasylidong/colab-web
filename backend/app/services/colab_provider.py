@@ -329,6 +329,24 @@ def _exec_timeout_args() -> List[str]:
     return ["--timeout", str(max(0, int(get_settings().colab_exec_idle_timeout_seconds)))]
 
 
+async def _communicate_cli(
+    proc: asyncio.subprocess.Process, data: Optional[bytes] = None, *, timeout: Optional[float] = None,
+) -> bytes:
+    """Keep draining the CLI pipes until it exits, before the ADC directory is removed."""
+    read = asyncio.create_task(proc.communicate(data))
+    try:
+        stdout, _ = await asyncio.wait_for(asyncio.shield(read), timeout)
+        return stdout
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        await read
+        raise
+
+
 class RealColabCLIProvider(BaseColabProvider):
     """Wraps google-colab-cli with strict per-account ADC & session config isolation."""
 
@@ -365,19 +383,9 @@ class RealColabCLIProvider(BaseColabProvider):
                     stderr=asyncio.subprocess.DEVNULL,
                     env=env,
                 )
-                # Drain stdout even on timeout before removing the credential directory.
-                read = asyncio.create_task(proc.communicate())
                 try:
-                    stdout, _ = await asyncio.wait_for(asyncio.shield(read), _USAGE_TIMEOUT_SECONDS)
-                except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
-                    if proc.returncode is None:
-                        try:
-                            proc.kill()
-                        except ProcessLookupError:
-                            pass
-                    await read
-                    if isinstance(exc, asyncio.CancelledError):
-                        raise
+                    stdout = await _communicate_cli(proc, timeout=_USAGE_TIMEOUT_SECONDS)
+                except asyncio.TimeoutError:
                     raise ColabUsageError("timeout") from None
                 if proc.returncode != 0:
                     raise ColabUsageError("upstream")
@@ -409,34 +417,37 @@ class RealColabCLIProvider(BaseColabProvider):
         lines: List[str] = []
         assert proc.stdout is not None
         fatal_seen = False
-        while True:
-            wait_for = _FATAL_EXIT_GRACE_SECONDS if fatal_seen else idle_timeout
-            try:
-                raw = await asyncio.wait_for(proc.stdout.readline(), timeout=wait_for)
-            except asyncio.TimeoutError:
-                note = (
-                    "[colab-cli] The CLI did not exit after losing the kernel connection; stopped it."
-                    if fatal_seen
-                    else f"[colab-cli] No output for {wait_for:.0f}s; stopped the command."
-                )
-                lines.append(note)
-                await on_log(note)
+        try:
+            while True:
+                wait_for = _FATAL_EXIT_GRACE_SECONDS if fatal_seen else idle_timeout
+                try:
+                    raw = await asyncio.wait_for(proc.stdout.readline(), timeout=wait_for)
+                except asyncio.TimeoutError:
+                    note = (
+                        "[colab-cli] The CLI did not exit after losing the kernel connection; stopped it."
+                        if fatal_seen
+                        else f"[colab-cli] No output for {wait_for:.0f}s; stopped the command."
+                    )
+                    lines.append(note)
+                    await on_log(note)
+                    return _ABORTED_EXIT_CODE, lines
+                if not raw:
+                    return await proc.wait(), lines
+                line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                if line:
+                    lines.append(line)
+                    await on_log(line)
+                    if any(marker in line for marker in _FATAL_CLI_MARKERS):
+                        fatal_seen = True
+        finally:
+            # A cancelled `colab new` must not keep requesting a GPU after we stop tracking it.
+            # Drain the pipe too: wait() alone can hang when the subprocess filled stdout.
+            if proc.returncode is None:
                 try:
                     proc.kill()
                 except ProcessLookupError:
                     pass
-                await proc.wait()
-                return _ABORTED_EXIT_CODE, lines
-            if not raw:
-                break
-            line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
-            if line:
-                lines.append(line)
-                await on_log(line)
-                if any(marker in line for marker in _FATAL_CLI_MARKERS):
-                    fatal_seen = True
-        rc = await proc.wait()
-        return rc, lines
+                await proc.communicate()
 
     async def create_session(
         self,
@@ -885,7 +896,7 @@ class RealColabCLIProvider(BaseColabProvider):
                 stderr=asyncio.subprocess.STDOUT,
                 env=env,
             )
-            stdout_bytes, _ = await proc.communicate(code.encode("utf-8"))
+            stdout_bytes = await _communicate_cli(proc, code.encode("utf-8"))
             # Only the line the probe printed counts; anything else is CLI chatter or a traceback.
             raw = next(
                 (

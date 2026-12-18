@@ -14,6 +14,7 @@ from ..deps import AgentAuthContext, get_current_admin, require_agent_scope
 from ..models import (
     AdminUser,
     GalleryAsset,
+    SpeechClip,
     StudioProject,
     StudioTask,
     StudioWorkflow,
@@ -22,6 +23,7 @@ from ..models import (
 from ..schemas import (
     GalleryAssetResponse,
     GalleryAssetUpdateRequest,
+    GalleryEditRequest,
     GalleryBulkMoveRequest,
     GalleryZipRequest,
     PromptParseRequest,
@@ -37,6 +39,7 @@ from ..schemas import (
     StudioWorkflowResponse,
 )
 from ..services.comfy_graph import graph_is_executable, is_ui_workflow
+from ..services.studio_clips import ClipError, edit_clips
 from ..services.studio_library import parse_mapping
 from ..services.studio_service import parse_mixed_prompts, studio_service
 
@@ -319,6 +322,8 @@ async def create_studio_tasks_batch(
             task = await studio_service.create_snapshot_task(db, item)
         except KeyError as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         results.append(await studio_service.to_task_response(db, task))
     return results
 
@@ -342,15 +347,16 @@ async def cancel_studio_task(
     _ctx: AgentAuthContext = Depends(require_agent_scope("comfyui")),
     db: AsyncSession = Depends(get_db),
 ) -> StudioTaskResponse:
-    task = await db.get(StudioTask, task_id)
-    if task is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
-    if task.status in ("queued", "running"):
-        task.status = "canceled"
-        task.completed_at = utcnow()
-        await db.commit()
-        await db.refresh(task)
-    return await studio_service.to_task_response(db, task)
+    async with studio_service.task_lock(task_id):
+        task = await db.get(StudioTask, task_id)
+        if task is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
+        if task.status in ("queued", "running"):
+            task.status = "canceled"
+            task.completed_at = utcnow()
+            await db.commit()
+            await db.refresh(task)
+        return await studio_service.to_task_response(db, task)
 
 
 @router.delete("/tasks/{task_id}")
@@ -359,12 +365,15 @@ async def delete_studio_task(
     _admin: AdminUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> Dict[str, Any]:
-    task = await db.get(StudioTask, task_id)
-    if task is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
-    await db.delete(task)
-    await db.commit()
-    return {"deleted": True, "id": task_id}
+    async with studio_service.task_lock(task_id):
+        task = await db.get(StudioTask, task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="Task not found")
+        if task.status == "running":
+            raise HTTPException(status_code=409, detail="请先取消正在执行的任务")
+        await db.delete(task)
+        await db.commit()
+        return {"deleted": True, "id": task_id}
 
 
 # ---------- Offline Gallery, Upload & ZIP Packaging ----------
@@ -425,6 +434,36 @@ async def upload_gallery_asset(
     return await studio_service.to_asset_response(db, asset)
 
 
+@router.post("/gallery/edit", response_model=GalleryAssetResponse, status_code=201)
+async def edit_gallery_video(
+    req: GalleryEditRequest,
+    _admin: AdminUser = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> GalleryAssetResponse:
+    try:
+        asset = await edit_clips(db, req)
+    except ClipError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return await studio_service.to_asset_response(db, asset)
+
+
+@router.post("/gallery/speech/{clip_id}", response_model=GalleryAssetResponse, status_code=201)
+async def import_speech_clip(
+    clip_id: str,
+    project_id: Optional[str] = None,
+    _admin: AdminUser = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> GalleryAssetResponse:
+    clip = await db.get(SpeechClip, clip_id)
+    if not clip or not clip.file_path or not Path(clip.file_path).is_file() or not Path(clip.file_path).stat().st_size:
+        raise HTTPException(status_code=404, detail="语音文件不存在")
+    asset = await studio_service.save_uploaded_asset(
+        db, filename=f"speech-{clip.id}.{clip.extension}", content=Path(clip.file_path).read_bytes(),
+        content_type=clip.mime_type, project_id=project_id, kind="audio", prompt=clip.text,
+    )
+    return await studio_service.to_asset_response(db, asset)
+
+
 @router.get("/gallery/{asset_id}/media")
 async def serve_gallery_media(
     asset_id: str,
@@ -439,6 +478,8 @@ async def serve_gallery_media(
             path=asset.local_path,
             media_type=asset.mime_type or "application/octet-stream",
             filename=asset.filename,
+            content_disposition_type="inline" if asset.mime_type.startswith(("video/", "audio/")) else "attachment",
+            headers={"X-Content-Type-Options": "nosniff"},
         )
     if asset.remote_url:
         return RedirectResponse(url=asset.remote_url)

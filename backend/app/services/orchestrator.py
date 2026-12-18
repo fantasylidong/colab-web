@@ -5,10 +5,11 @@ import json
 import re
 import secrets
 import shutil
+import tempfile
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Deque, Dict, List, Optional, Set
+from typing import Any, Deque, Dict, Iterable, List, Optional, Set, Tuple
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -34,6 +35,7 @@ from ..security import decrypt_secret
 from .cloudflare_service import cloudflare_service
 from .colab_provider import get_colab_provider
 from .notebook_engine import notebook_engine
+from . import studio_profiles
 
 
 def _ensure_utc(dt: datetime) -> datetime:
@@ -57,6 +59,23 @@ GPU_VRAM_GB: Dict[str, int] = {
 }
 
 GPU_DEFAULT_ORDER: List[str] = ["G4", "H100", "A100", "L4", "T4"]
+
+
+def params_for_gpu(
+    gpu_params: Dict[str, Dict[str, Any]],
+    gpu_type: str,
+    params: Dict[str, Any],
+    pinned: Iterable[str] = (),
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Merge a notebook's per-GPU param values into ``params``.
+
+    ``pinned`` names params the user set explicitly for this launch; those are kept. Returns the
+    merged params and the values that were applied.
+    """
+    profile = gpu_params.get((gpu_type or "").strip().upper()) or {}
+    keep = set(pinned)
+    applied = {k: v for k, v in profile.items() if k not in keep and params.get(k) != v}
+    return {**params, **applied}, applied
 
 
 def resolve_gpu_candidates(
@@ -248,6 +267,10 @@ class RuntimeOrchestrator:
                 pass
         if req.params:
             merged_params.update(req.params)
+        # Reserved for the effective plan written by the scheduler after assignment.
+        merged_params.pop('_studio_workflows', None)
+        merged_params.pop('_studio_vram_mb', None)
+        merged_params.pop('_studio_model_bytes', None)
 
         merged_env_secrets: Dict[str, str] = {}
         # 1. Global auto-inject secrets from Vault (lowest precedence)
@@ -334,6 +357,7 @@ class RuntimeOrchestrator:
             if drive_acc is None:
                 raise ValueError(f"Drive account not found: {drive_account_id}")
 
+        nb_defaults = {pf.name: pf.default for pf in nb_info.params}
         gpu_candidates = resolve_gpu_candidates(
             primary_gpu=gpu_type,
             strategy=gpu_strategy,
@@ -341,9 +365,44 @@ class RuntimeOrchestrator:
             min_vram_gb=req.min_vram_gb,
         )
 
+        if req.studio_workflows:
+            # A Studio launch is disposable by default. It must not silently touch Drive,
+            # remember station switches, or persist credentials in plain-text #@param values.
+            if req.mount_drive is None and not preset:
+                mount_drive = False
+            if any(merged_params.get(k) for k in ('HF_TOKEN', 'NGROK_AUTHTOKEN')):
+                raise ValueError('请通过密钥库或 env_secrets 注入令牌，不能作为普通工作流参数保存')
+            valid_t4 = all(map(studio_profiles.t4_candidate, req.studio_workflows))
+            gpu_candidates = [
+                gpu for gpu in gpu_candidates
+                if gpu in GPU_DEFAULT_ORDER and GPU_VRAM_GB[gpu] >= req.min_vram_gb and (gpu != 'T4' or valid_t4)
+            ]
+            if not gpu_candidates:
+                raise ValueError('所选工作流无符合显存要求的候选 GPU；CPU 不支持，T4 仅适用于轻量工作流')
+            has_ltx = any(w.startswith('ltx25-') for w in req.studio_workflows)
+            if has_ltx and merged_params.get('LTX25_VARIANT'):
+                if not str(merged_params['LTX25_VARIANT']).startswith(('distilled-int8', 'distilled-bf16')):
+                    raise ValueError('所选 LTX 工作流要求 Distilled 权重，请取消 Dev 选项')
+            # Keep the original configuration for explicit remember_config requests only.
+            launch_params = studio_profiles.station_params(nb_info, req.studio_workflows, merged_params, mount_drive)
+            if (not req.studio_install_plugins and not launch_params.get('ENABLE_ENV_SNAPSHOT', True)
+                    and studio_profiles.extra_plugins(req.studio_workflows)):
+                raise ValueError('新工作站缺少本工作流的第三方插件；请允许安装，或使用已预装插件的 Drive 快照')
+            notebook_engine.validate_studio_station(nb_info, req.studio_workflows, mount_drive, req.studio_install_plugins)
+        else:
+            launch_params = merged_params
+
         # Atomic per-account lock prevents rapid double-click spawning duplicate provisioning VMs
         acc_lock = self._account_launch_locks.setdefault(account.id, asyncio.Lock())
         async with acc_lock:
+            if req.studio_workflows:
+                active = await db.scalar(select(RuntimeInstance.id).where(
+                    RuntimeInstance.account_id == account.id,
+                    RuntimeInstance.service_type == 'comfyui',
+                    RuntimeInstance.status.not_in(('error', 'stopped')),
+                ).limit(1))
+                if active:
+                    raise ValueError(f'已有 ComfyUI 实例 {active} 或正在排队，请在创作台选择它，不重复分配 GPU。')
             runtime = RuntimeInstance(
                 session_name=candidate,
                 account_id=account.id,
@@ -361,7 +420,7 @@ class RuntimeOrchestrator:
                 remote_port=remote_port,
                 cf_mode=initial_cf_mode,
                 service_api_key=service_api_key,
-                params_json=json.dumps(merged_params, ensure_ascii=False),
+                params_json=json.dumps(launch_params, ensure_ascii=False),
                 idle_timeout_minutes=idle_timeout_minutes,
                 cu_rate_per_hour=cu_rate,
                 last_activity_at=utcnow(),
@@ -375,7 +434,7 @@ class RuntimeOrchestrator:
                     conv.active_runtime_id = runtime.id
                     conv.updated_at = utcnow()
 
-            if req.remember_config:
+            if req.remember_config and (not req.studio_workflows or 'remember_config' in fields_set):
                 last_cfg = await db.get(NotebookLastConfig, nb_info.id)
                 remembered_cf_mode = req.cf_mode if req.cf_mode else "direct_tunnel"
                 if last_cfg is None:
@@ -425,9 +484,19 @@ class RuntimeOrchestrator:
                 runtime_id=runtime.id,
                 subdomain=subdomain,
                 requested_cf_mode=req.cf_mode,
-                merged_params=merged_params,
+                merged_params=launch_params,
                 env_secrets=merged_env_secrets,
+                # The WebUI submits every form field: only values changed from the notebook's
+                # defaults count as the user's choice over a per-GPU profile.
+                pinned_params=[
+                    name
+                    for name, value in merged_params.items()
+                    if name not in nb_defaults or nb_defaults[name] != value
+                ],
                 gpu_candidates=gpu_candidates,
+                studio_workflows=req.studio_workflows,
+                studio_auto_precision=req.studio_auto_precision,
+                studio_install_plugins=req.studio_install_plugins,
                 auto_retry_on_busy=req.auto_retry_on_busy,
                 retry_interval_seconds=req.retry_interval_seconds,
                 max_queue_minutes=req.max_queue_minutes,
@@ -438,13 +507,17 @@ class RuntimeOrchestrator:
         return runtime
 
     async def cancel_gpu_queue(self, db: AsyncSession, runtime_id: str) -> RuntimeInstance:
-        runtime = await db.get(RuntimeInstance, runtime_id)
+        runtime = await db.get(RuntimeInstance, runtime_id, populate_existing=True)
         if runtime is None:
             raise KeyError(f"Runtime not found: {runtime_id}")
         cancel_ev = self._queue_cancel_events.get(runtime_id)
         if cancel_ev is not None:
             cancel_ev.set()
         if runtime.status in ("queuing_gpu", "provisioning"):
+            if runtime.allocated_at:
+                # Provisioning includes post-allocation setup/VRAM probing. Cancelling
+                # the worker alone at that point would leave a billed VM behind.
+                return await self.stop_runtime(db, runtime_id, reason='用户已取消 GPU 排队抢卡')
             task = self._tasks.pop(runtime_id, None)
             if task is not None and not task.done():
                 task.cancel()
@@ -465,16 +538,20 @@ class RuntimeOrchestrator:
         merged_params: Dict[str, Any],
         env_secrets: Dict[str, str],
         gpu_candidates: Optional[List[str]] = None,
+        pinned_params: Optional[List[str]] = None,
+        studio_workflows: Optional[List[str]] = None,
+        studio_auto_precision: bool = True,
+        studio_install_plugins: bool = False,
         auto_retry_on_busy: bool = False,
         retry_interval_seconds: int = 15,
         max_queue_minutes: int = 30,
     ) -> None:
         session_factory = get_session_factory()
-        patched_path: Optional[Path] = None
 
         async def on_log(line: str) -> None:
             self.append_log(runtime_id, line)
 
+        provisioned = False
         try:
             async with session_factory() as db:
                 runtime = await db.get(RuntimeInstance, runtime_id)
@@ -585,6 +662,45 @@ class RuntimeOrchestrator:
                 await on_log(
                     f"[gpu-scheduler] Assigned fallback GPU '{assigned_gpu}' (rate={notebook_engine.estimate_cu_rate(assigned_gpu)} CU/h)."
                 )
+            try:
+                gpu_profile = notebook_engine.get_notebook(notebook_id).gpu_params
+            except KeyError:
+                gpu_profile = {}
+            pinned = set(pinned_params or [])
+            merged_params, applied = params_for_gpu(gpu_profile, assigned_gpu, merged_params, pinned)
+            if studio_workflows:
+                vram_mb = None
+                variant = merged_params.get('LTX25_VARIANT', '') if 'LTX25_VARIANT' in pinned else ''
+                if (assigned_gpu == 'A100' and studio_auto_precision and not variant
+                        and any(slug.startswith('ltx25-') for slug in studio_workflows)):
+                    try:
+                        metrics = await asyncio.wait_for(provider.probe_gpu_metrics(
+                            account=account, session_name=session_name, runtime_id=runtime_id, gpu_type=assigned_gpu,
+                        ), 30)
+                        vram_mb = metrics.vram_total_mb
+                    except Exception:
+                        await on_log('[gpu-scheduler] No VRAM reading; using conservative A100 defaults.')
+                if studio_auto_precision:
+                    studio_workflows = list(dict.fromkeys(
+                        studio_profiles.precision_slug(w, assigned_gpu, vram_mb, variant) for w in studio_workflows
+                    ))
+                if assigned_gpu == 'T4' and 'VRAM_MODE' not in pinned:
+                    merged_params['VRAM_MODE'] = applied['VRAM_MODE'] = '--lowvram (低显存兼容模式)'
+                for slug in studio_workflows:
+                    if slug.startswith('ltx25-'):
+                        profile = gpu_profile.get('G4' if slug.endswith('-bf16') else 'L4', {})
+                        if 'LTX25_VARIANT' in profile:
+                            merged_params['LTX25_VARIANT'] = applied['LTX25_VARIANT'] = profile['LTX25_VARIANT']
+                        break
+                merged_params['_studio_workflows'] = studio_workflows
+                if vram_mb:
+                    merged_params['_studio_vram_mb'] = vram_mb
+                await on_log('[studio] Model plan: ' + ', '.join(studio_workflows))
+            if applied:
+                await on_log(
+                    f"[gpu-scheduler] Using the {assigned_gpu} profile: "
+                    + ", ".join(f"{k}={v}" for k, v in applied.items())
+                )
 
             # 2. Optional interactive Google Drive mount (supports separate drive_account_id!)
             if mount_drive:
@@ -636,6 +752,8 @@ class RuntimeOrchestrator:
                 if rt is None or rt.status in ("stopping", "stopped"):
                     return
                 rt.status = "launching_notebook"
+                # Later actions (e.g. restart_comfyui) must reuse the assigned card's profile.
+                rt.params_json = json.dumps(merged_params, ensure_ascii=False)
                 rt.drive_auth_url = ""
                 rt.last_activity_at = utcnow()
                 await db.commit()
@@ -707,25 +825,31 @@ class RuntimeOrchestrator:
 
             tmp_dir = get_settings().data_dir / "tmp"
             tmp_dir.mkdir(parents=True, exist_ok=True)
-            patched_path = tmp_dir / f"patched_{runtime_id}.ipynb"
-            notebook_engine.build_patched_notebook(
-                notebook_id=notebook_id,
-                params=effective_params,
-                env_inject=env_inject,
-                output_path=patched_path,
-                selected_cells=None,
-                skip_drive_mount=True,
-            )
+            # The CLI writes an _output.ipynb alongside its input, including the injected secrets.
+            # Isolate both copies and remove them together, even if execution fails or is cancelled.
+            with tempfile.TemporaryDirectory(dir=tmp_dir, prefix="launch-") as workdir:
+                patched_path = Path(workdir) / f"patched_{runtime_id}.ipynb"
+                notebook_engine.build_patched_notebook(
+                    notebook_id=notebook_id,
+                    params=effective_params,
+                    env_inject=env_inject,
+                    output_path=patched_path,
+                    selected_cells=None,
+                    skip_drive_mount=True,
+                    studio_workflows=studio_workflows,
+                    studio_install_plugins=studio_install_plugins,
+                    studio_mount_drive=mount_drive,
+                )
 
-            # 6. Execute patched notebook
-            await provider.exec_notebook(
-                account=account,
-                session_name=session_name,
-                notebook_path=patched_path,
-                on_log=on_log,
-                cf_tunnel_token=cf_tunnel_token,
-                cf_mode=cf_mode,
-            )
+                # 6. Execute patched notebook
+                await provider.exec_notebook(
+                    account=account,
+                    session_name=session_name,
+                    notebook_path=patched_path,
+                    on_log=on_log,
+                    cf_tunnel_token=cf_tunnel_token,
+                    cf_mode=cf_mode,
+                )
 
             # 7. Open local port-forward tunnel
             local_port: Optional[int] = None
@@ -757,6 +881,14 @@ class RuntimeOrchestrator:
                 if rt is None or rt.status in ("stopping", "stopped"):
                     return
                 rt.status = "running"
+                if studio_workflows:
+                    for event in reversed(self._events.get(runtime_id, ())):
+                        if event.event == 'studio_models_ready':
+                            size = event.data.get('model_bytes')
+                            if type(size) is int and 0 < size < 2**50:
+                                merged_params['_studio_model_bytes'] = size
+                                rt.params_json = json.dumps(merged_params, ensure_ascii=False)
+                            break
                 rt.local_proxy_port = local_port
                 rt.local_upstream_url = local_upstream_url
                 if public_url:
@@ -786,6 +918,18 @@ class RuntimeOrchestrator:
         except Exception as exc:
             err_text = str(exc)
             self.append_log(runtime_id, f"[ERROR] {err_text}")
+            if studio_workflows and provisioned:
+                # A failed gated download or a plugin installation failure occurs
+                # after allocation, before the running-only idle watchdog can help.
+                proc = self._port_forward_procs.pop(runtime_id, None)
+                if proc is not None:
+                    await self._terminate_process(proc)
+                self._cf_tunnel_tokens.pop(runtime_id, None)
+                try:
+                    await provider.stop_session(account, session_name, on_log)
+                except Exception as stop_error:
+                    err_text += '；自动释放 GPU 失败，请在 Colab 检查会话'
+                    await on_log(f'[WARN] Studio startup cleanup failed: {stop_error}')
             try:
                 async with session_factory() as db:
                     rt = await db.get(RuntimeInstance, runtime_id)
@@ -798,11 +942,6 @@ class RuntimeOrchestrator:
                 pass
             self.broadcast_status(runtime_id, "error", error_message=err_text)
         finally:
-            if patched_path is not None and patched_path.exists():
-                try:
-                    patched_path.unlink()
-                except OSError:
-                    pass
             current = asyncio.current_task()
             if self._tasks.get(runtime_id) is current:
                 self._tasks.pop(runtime_id, None)

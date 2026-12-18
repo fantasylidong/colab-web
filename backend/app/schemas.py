@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -129,6 +129,9 @@ class NotebookInfo(BaseModel):
     cell_count: int
     params: List[NotebookParamField] = Field(default_factory=list)
     actions: List[NotebookActionInfo] = Field(default_factory=list)
+    # Param values to use on a given GPU (manifest ``gpu_params``), applied once the card is known:
+    # a fallback launch then runs a configuration that fits the machine it actually got.
+    gpu_params: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
 
 
 class PresetCreateRequest(BaseModel):
@@ -172,6 +175,9 @@ class RuntimeLaunchRequest(BaseModel):
     drive_account_id: Optional[str] = None
     gpu_strategy: str = "strict"  # strict | fallback
     gpu_candidates: List[str] = Field(default_factory=list)
+    studio_workflows: List[str] = Field(default_factory=list, max_length=12)
+    studio_auto_precision: bool = True
+    studio_install_plugins: bool = False
     min_vram_gb: int = Field(default=0, ge=0, le=256)
     auto_retry_on_busy: bool = False
     retry_interval_seconds: int = Field(default=15, ge=1, le=300)
@@ -720,8 +726,14 @@ class StudioWorkflowResponse(BaseModel):
     param_mapping: Dict[str, List[str]] = Field(default_factory=dict)
     # Model files the stored graph loads: [{"folder": "loras", "name": "x.safetensors"}].
     required_models: List[Dict[str, str]] = Field(default_factory=list)
+    preparation: Dict[str, Any] = Field(default_factory=dict)
     created_at: datetime
     updated_at: datetime
+
+
+class TrackPoint(BaseModel):
+    x: float = Field(ge=0, le=1)
+    y: float = Field(ge=0, le=1)
 
 
 class StudioTaskCreateRequest(BaseModel):
@@ -756,6 +768,18 @@ class StudioTaskCreateRequest(BaseModel):
     loras: List[StudioLoraSlot] = Field(default_factory=list)
     node_overrides: Dict[str, Any] = Field(default_factory=dict)
     auto_dispatch: bool = True
+    auto_precision: bool = False
+    media: Dict[str, str] = Field(default_factory=dict, max_length=5)
+    start_sec: Optional[float] = Field(default=None, ge=0, le=100000)
+    duration_sec: Optional[float] = Field(default=None, ge=0, le=1000)
+    scale_by: Optional[float] = Field(default=None, ge=0.25, le=8)
+    multiplier: Optional[int] = Field(default=None, ge=2, le=16)
+    bpm: Optional[int] = Field(default=None, ge=10, le=300)
+    lyrics: Optional[str] = Field(default=None, max_length=16384)
+    mask_prompt: Optional[str] = Field(default=None, max_length=512)
+    tracks: List[List[TrackPoint]] = Field(default_factory=list, max_length=16)
+    postprocess: List[str] = Field(default_factory=list, max_length=3)
+    segment_sec: Optional[int] = Field(default=None, ge=1, le=120)
 
 
 class StudioTaskBatchCreateRequest(BaseModel):
@@ -774,6 +798,7 @@ class StudioTaskResponse(BaseModel):
     status: str
     prompt: str
     negative_prompt: str
+    dispatch_when_ready: bool = False
     params_snapshot: Dict[str, Any] = Field(default_factory=dict)
     alignment_notes: List[str] = Field(default_factory=list)
     remote_prompt_id: str = ""
@@ -784,6 +809,18 @@ class StudioTaskResponse(BaseModel):
     created_at: datetime
     started_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None
+
+
+class GalleryClip(BaseModel):
+    asset_id: str = Field(min_length=1, max_length=32)
+    start_sec: float = Field(default=0, ge=0, le=100000)
+    duration_sec: float = Field(default=0, ge=0, le=1200)
+
+
+class GalleryEditRequest(BaseModel):
+    clips: List[GalleryClip] = Field(min_length=1, max_length=12)
+    speed: Literal[0.5, 1, 2] = 1
+    project_id: Optional[str] = None
 
 
 class GalleryAssetResponse(BaseModel):

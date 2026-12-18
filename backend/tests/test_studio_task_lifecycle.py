@@ -181,6 +181,8 @@ class FakeComfyUI:
             return httpx.Response(404, json={"error": "not found"})
         if path == "/object_info":
             return httpx.Response(200, json=self.object_info)
+        if path == "/view":
+            return httpx.Response(200, content=b"test-mp4", headers={"content-type": "video/mp4"})
         if path == "/upload/image":
             filename = request.content.split(b'filename="')[1].split(b'"')[0].decode()
             self.uploads.append(filename)
@@ -278,6 +280,7 @@ async def test_builtin_workflow_runs_the_template_saved_on_comfyui(
     gallery = (await client.get("/api/studio/gallery", headers=admin_headers)).json()
     asset = next(a for a in gallery if a["id"] == task["asset_ids"][0])
     assert asset["remote_url"].startswith("https://comfy.example.test/view?filename=ComfyUI_00001.mp4")
+    assert asset["kind"] == "video" and asset["mime_type"] == "video/mp4"
 
 
 @pytest.mark.asyncio
@@ -383,7 +386,7 @@ async def test_workflow_graph_source_and_replacement(
     assert wan["comfy_templates"][0] == "01_Wan2.2_14B_T2V_PRO6000.json"
     # Every built-in preset now has somewhere to get a runnable graph from; the workflows bundled
     # under templates/studio_workflows all ship theirs.
-    bundled = {slug for slug, w in workflows.items() if "Drawing Studio" in w["tags"]}
+    bundled = {slug for slug, w in workflows.items() if {"Drawing Studio", "Colab Web"} & set(w["tags"])}
     assert bundled and all(workflows[slug]["graph_source"] == "api" for slug in bundled)
     assert {slug: w["graph_source"] for slug, w in workflows.items() if slug not in bundled} == {
         "minimax-h3-fl2va-t2v": "comfy_template",
@@ -559,3 +562,37 @@ async def test_builtin_inpaint_graph_receives_image_mask_and_parameters(
     )
     assert no_slot.json()["status"] == "completed"
     assert "蒙版未使用" in " ".join(no_slot.json()["alignment_notes"])
+
+
+@pytest.mark.asyncio
+async def test_forwarded_ltx_video_survives_shutdown(
+    client: httpx.AsyncClient, admin_headers: Dict[str, str], db_session, test_settings, fake_comfy: FakeComfyUI
+) -> None:
+    import io
+    import zipfile
+
+    runtime = await _comfy_runtime(client, admin_headers, db_session)
+    runtime.public_url = ""
+    runtime.local_upstream_url = "http://127.0.0.1:33131"
+    await db_session.commit()
+    test_settings.colab_provider = "real"
+    fake_comfy.object_info = {}
+    task = (await client.post(
+        "/api/studio/tasks", headers=admin_headers,
+        json={"runtime_id": runtime.id, "workflow_slug": "ltx25-t2v-distilled-int8", "prompt": "a forest"},
+    )).json()
+    assert task["status"] == "completed", task["error_message"]
+    assert any(p.startswith("/view?") for p in fake_comfy.raw_paths)
+    runtime.status = "stopped"
+    await db_session.commit()
+    comfyui_service.set_http_client(None)
+    asset_id, = task["asset_ids"]
+    assets = (await client.get("/api/studio/gallery", headers=admin_headers)).json()
+    asset = next(a for a in assets if a["id"] == asset_id)
+    assert asset["kind"] == "video" and asset["remote_url"] == ""
+    assert asset["file_size_bytes"] == len(b"test-mp4")
+    media = await client.get(asset["media_url"], headers=admin_headers)
+    assert media.status_code == 200 and media.content == b"test-mp4"
+    exported = await client.post("/api/studio/gallery/zip", headers=admin_headers, json={"asset_ids": [asset_id]})
+    with zipfile.ZipFile(io.BytesIO(exported.content)) as zf:
+        assert zf.read(f"{asset_id}_ComfyUI_00001.mp4") == media.content

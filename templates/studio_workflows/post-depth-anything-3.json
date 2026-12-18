@@ -1,0 +1,121 @@
+{
+  "id": "post-depth-anything-3",
+  "name": "Depth Anything 3 · 视频深度图",
+  "source": "colab-web",
+  "engine_family": "video_post",
+  "category": "video",
+  "tags": [
+    "视频后处理",
+    "Depth Anything 3",
+    "深度图",
+    "视频控制"
+  ],
+  "defaults": {
+    "start_sec": 0.0,
+    "duration_sec": 0.0
+  },
+  "workflow": {
+    "1": {
+      "class_type": "LoadVideo",
+      "inputs": {
+        "file": "input.mp4"
+      }
+    },
+    "2": {
+      "class_type": "Video Slice",
+      "inputs": {
+        "video": [
+          "1",
+          0
+        ],
+        "start_time": 0.0,
+        "duration": 0.0,
+        "strict_duration": false
+      }
+    },
+    "3": {
+      "class_type": "GetVideoComponents",
+      "inputs": {
+        "video": [
+          "2",
+          0
+        ]
+      }
+    },
+    "4": {
+      "class_type": "LoadDA3Model",
+      "inputs": {
+        "model_name": "depth_anything_3_mono_large.safetensors",
+        "weight_dtype": "default"
+      }
+    },
+    "5": {
+      "class_type": "DA3Inference",
+      "inputs": {
+        "da3_model": [
+          "4",
+          0
+        ],
+        "image": [
+          "3",
+          0
+        ],
+        "resolution": 504,
+        "resize_method": "lower_bound_resize",
+        "mode": "mono"
+      }
+    },
+    "6": {
+      "class_type": "DA3Render",
+      "inputs": {
+        "da3_geometry": [
+          "5",
+          0
+        ],
+        "output": "depth",
+        "output.normalization": "v2_style",
+        "output.apply_sky_clip": false
+      }
+    },
+    "30": {
+      "class_type": "CreateVideo",
+      "inputs": {
+        "images": [
+          "6",
+          0
+        ],
+        "audio": [
+          "3",
+          1
+        ],
+        "fps": [
+          "3",
+          2
+        ],
+        "bit_depth": 8
+      }
+    },
+    "31": {
+      "class_type": "SaveVideo",
+      "inputs": {
+        "video": [
+          "30",
+          0
+        ],
+        "filename_prefix": "video/Studio_post-depth-anything-3",
+        "format": "mp4",
+        "format.codec": "h264"
+      }
+    }
+  },
+  "mapping": {
+    "source_video": "1.file",
+    "start_sec": "2.start_time",
+    "duration_sec": "2.duration"
+  },
+  "downloads": {
+    "geometry_estimation/depth_anything_3_mono_large.safetensors": "https://huggingface.co/Comfy-Org/Depth-Anything-3/resolve/main/geometry_estimation/depth_anything_3_mono_large.safetensors"
+  },
+  "upstream": "https://github.com/Comfy-Org/workflow_templates/blob/9c8a4c6118b70478780197f17be9685503c6d5c5/templates/utility_depth_anything3_video_depth_estimation.json",
+  "import_notes": "逐帧单目相对深度估计，保存灰度 MP4 引导视频，保留原声与帧率。输出不是以米为单位的绝对距离。 按秒裁剪，时长填 0 处理至片尾；长视频建议分段处理。"
+}

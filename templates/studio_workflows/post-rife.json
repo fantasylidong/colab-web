@@ -1,0 +1,177 @@
+{
+  "id": "post-rife",
+  "name": "RIFE 4.25 · 视频补帧",
+  "source": "colab-web",
+  "engine_family": "video_post",
+  "category": "video",
+  "tags": [
+    "视频后处理",
+    "补帧",
+    "RIFE"
+  ],
+  "defaults": {
+    "start_sec": 0.0,
+    "duration_sec": 0.0,
+    "multiplier": 2
+  },
+  "workflow": {
+    "1": {
+      "class_type": "LoadVideo",
+      "inputs": {
+        "file": "input.mp4"
+      }
+    },
+    "2": {
+      "class_type": "Video Slice",
+      "inputs": {
+        "video": [
+          "1",
+          0
+        ],
+        "start_time": 0.0,
+        "duration": 0.0,
+        "strict_duration": false
+      }
+    },
+    "3": {
+      "class_type": "GetVideoComponents",
+      "inputs": {
+        "video": [
+          "2",
+          0
+        ]
+      }
+    },
+    "4": {
+      "class_type": "FrameInterpolationModelLoader",
+      "inputs": {
+        "model_name": "rife_v4.25.safetensors"
+      }
+    },
+    "5": {
+      "class_type": "PrimitiveInt",
+      "inputs": {
+        "value": 2
+      }
+    },
+    "6": {
+      "class_type": "FrameInterpolate",
+      "inputs": {
+        "interp_model": [
+          "4",
+          0
+        ],
+        "images": [
+          "3",
+          0
+        ],
+        "multiplier": [
+          "5",
+          0
+        ]
+      }
+    },
+    "7": {
+      "class_type": "ComfyMathExpression",
+      "inputs": {
+        "expression": "a * b",
+        "values.a": [
+          "3",
+          2
+        ],
+        "values.b": [
+          "5",
+          0
+        ]
+      }
+    },
+    "8": {
+      "class_type": "ImageFromBatch",
+      "inputs": {
+        "image": [
+          "3",
+          0
+        ],
+        "batch_index": -1,
+        "length": 1
+      }
+    },
+    "9": {
+      "class_type": "ComfyMathExpression",
+      "inputs": {
+        "expression": "a - 1",
+        "values.a": [
+          "5",
+          0
+        ]
+      }
+    },
+    "10": {
+      "class_type": "RepeatImageBatch",
+      "inputs": {
+        "image": [
+          "8",
+          0
+        ],
+        "amount": [
+          "9",
+          1
+        ]
+      }
+    },
+    "11": {
+      "class_type": "BatchImagesNode",
+      "inputs": {
+        "images.image0": [
+          "6",
+          0
+        ],
+        "images.image1": [
+          "10",
+          0
+        ]
+      }
+    },
+    "30": {
+      "class_type": "CreateVideo",
+      "inputs": {
+        "images": [
+          "11",
+          0
+        ],
+        "audio": [
+          "3",
+          1
+        ],
+        "fps": [
+          "7",
+          0
+        ],
+        "bit_depth": 8
+      }
+    },
+    "31": {
+      "class_type": "SaveVideo",
+      "inputs": {
+        "video": [
+          "30",
+          0
+        ],
+        "filename_prefix": "video/Studio_post-rife",
+        "format": "mp4",
+        "format.codec": "h264"
+      }
+    }
+  },
+  "mapping": {
+    "source_video": "1.file",
+    "start_sec": "2.start_time",
+    "duration_sec": "2.duration",
+    "multiplier": "5.value"
+  },
+  "downloads": {
+    "frame_interpolation/rife_v4.25.safetensors": "https://huggingface.co/Comfy-Org/frame_interpolation/resolve/main/frame_interpolation/rife_v4.25.safetensors"
+  },
+  "upstream": "https://github.com/Comfy-Org/workflow_templates/blob/9c8a4c6118b70478780197f17be9685503c6d5c5/templates/utility_video_frame_interpolation.json",
+  "import_notes": "默认帧率翻倍（24→48、30→60）。原生插帧后延长末帧，保持总时长与原声同步。 按秒裁剪，时长填 0 处理至片尾；长视频建议分段处理。"
+}

@@ -1,6 +1,6 @@
 """Bundled Studio workflows, and graph building driven by an explicit parameter mapping.
 
-The files under ``templates/studio_workflows`` come from Drawing Studio
+Most files under ``templates/studio_workflows`` come from Drawing Studio
 (https://github.com/TizenryA/drawing-studio-release, AGPL-3.0; refreshed with ``sync.py`` there).
 Each one holds a runnable API-format node graph plus a ``mapping`` that names the node inputs every
 parameter controls, e.g. ``{"steps": "30.steps", "seed": ["11.seed", "30.seed"]}``.
@@ -28,20 +28,36 @@ H3_I2V_NODE = "MiniMaxH3ImageToVideo"
 H3_GUIDE_NODE = "MiniMaxH3AddGuide"
 H3_VIDEO_NODES = (H3_REF_NODE, H3_I2V_NODE)
 H3_MAX_IMAGES = 9
+LTX_FIRST_FRAME_NODE = "LTXVImgToVideoInplace"
 
 # Parameters whose mapping targets are media loaders; they are wired when a task is dispatched
 # (the files have to be uploaded to the ComfyUI machine first), not when the snapshot is taken.
-MEDIA_PARAMS = ("image", "last_image", "source_video")
+MEDIA_KINDS = {"image": "image", "last_image": "image", "source_video": "video", "mask_video": "video", "audio": "audio"}
+MEDIA_PARAMS = tuple(MEDIA_KINDS)
+EXTRA_FIELDS = ("start_sec", "duration_sec", "scale_by", "multiplier", "bpm", "lyrics", "mask_prompt", "tracks")
 
 _INT_PARAMS = {"seed", "steps", "width", "height", "frames", "batch_size"}
 _FLOAT_PARAMS = {"cfg", "shift", "denoise"}
-_DEFAULT_PARAM_KEYS = ("width", "height", "frames", "steps", "cfg", "shift", "sampler", "scheduler", "denoise")
+_DEFAULT_PARAM_KEYS = ("width", "height", "frames", "steps", "cfg", "shift", "sampler", "scheduler", "denoise", *EXTRA_FIELDS)
 
 _LORA_NODES = ("LoraLoader", "LoraLoaderModelOnly")
 _VIDEO_OUTPUT_NODES = {"SaveVideo", "CreateVideo", "VHS_VideoCombine"}
 
 # Loader inputs that name a model file -> the ComfyUI models/ sub-folder it is read from.
 MODEL_LOADER_INPUTS: Dict[str, Dict[str, str]] = {
+    "FrameInterpolationModelLoader": {"model_name": "frame_interpolation"},
+    "LoadMoGeModel": {"model_name": "geometry_estimation"},
+    "LoadDA3Model": {"model_name": "geometry_estimation"},
+    "LoadBackgroundRemovalModel": {"bg_removal_name": "background_removal"},
+    "ImageOnlyCheckpointLoader": {"ckpt_name": "checkpoints"},
+    "AudioEncoderLoader": {"audio_encoder_name": "audio_encoders"},
+    "CLIPVisionLoader": {"clip_name": "clip_vision"},
+    "OpticalFlowLoader": {"model_name": "optical_flow"},
+    "LTXICLoRALoaderModelOnly": {"lora_name": "loras"},
+    "Load LakonLab Adapter": {"adapter_name": "loras"},
+    "ModelPatchLoader": {"name": "model_patches"},
+    "MMAudioModelLoader": {"mmaudio_model": "mmaudio"},
+    "MMAudioFeatureUtilsLoader": {k: "mmaudio" for k in ("vae_model", "synchformer_model", "clip_model")},
     "CheckpointLoaderSimple": {"ckpt_name": "checkpoints"},
     "UNETLoader": {"unet_name": "diffusion_models"},
     "CLIPLoader": {"clip_name": "text_encoders"},
@@ -60,10 +76,12 @@ MODEL_LOADER_INPUTS: Dict[str, Dict[str, str]] = {
     "SeedVR2LoadVAEModel": {"model": "SEEDVR2"},
     "MinimaxH3LatentUpscaler3DRefineHandoff": {"model_name": "latent_upscale_models"},
     "RIFE VFI": {"ckpt_name": "vfi_models"},
+    "LatentUpscaleModelLoader": {"model_name": "latent_upscale_models"},
 }
 
 _ENGINE_LABELS = {
     "minimax_h3": "MiniMax H3",
+    "ltx25": "LTX-2.5",
     "moss": "MOSS",
     "anima": "Anima",
     "sdxl": "Illustrious / SDXL",
@@ -498,6 +516,25 @@ def wire_h3_media(
     return notes
 
 
+def wire_ltx_first_frame(graph: Dict[str, Any], images: List[str]) -> List[str]:
+    """Point an LTX-2.5 image-to-video graph's first-frame loader at the first image (in place).
+
+    Text-to-video LTX graphs have no first-frame node and are left alone.
+    """
+    if not _class_ids(graph, LTX_FIRST_FRAME_NODE):
+        return []
+    loaders = _class_ids(graph, "LoadImage")
+    if not loaders:
+        return []
+    if not images:
+        raise WorkflowBuildError("LTX-2.5 图生视频需要一张首帧图片：请在图库把图片加入参考素材后再提交，或改用文生视频工作流。")
+    graph[loaders[0]]["inputs"]["image"] = images[0]
+    notes = ["LTX-2.5 已把第一张参考图作为首帧"]
+    if len(images) > 1:
+        notes.append(f"LTX-2.5 只使用一张首帧，其余 {len(images) - 1} 张参考图已忽略")
+    return notes
+
+
 def apply_h3_frame_interpolation(graph: Dict[str, Any], target_fps: int) -> List[str]:
     """Insert RIFE 2x interpolation (24 -> 48 fps) before the video is assembled (in place).
 
@@ -602,7 +639,7 @@ def adapt_to_installed_nodes(
         known = {**required, **(schema.get("optional") or {})}
         if not known:
             continue
-        for key in [k for k in inputs if k not in known]:
+        for key in [k for k in inputs if k.split(".", 1)[0] not in known]:
             del inputs[key]
         for key, spec in required.items():
             options = spec[1] if isinstance(spec, (list, tuple)) and len(spec) > 1 and isinstance(spec[1], dict) else {}
@@ -644,6 +681,8 @@ def adapt_to_installed_nodes(
 def _engine_family(graph: Dict[str, Any]) -> str:
     if h3_video_nodes(graph):
         return "minimax_h3"
+    if _class_ids(graph, "EmptyLTXVLatentVideo"):
+        return "ltx25"
     unets = [str(inputs.get("unet_name", "")).lower() for _, n, inputs in _nodes(graph) if n.get("class_type") == "UNETLoader"]
     if any("moss" in name for name in unets):
         return "moss"
@@ -654,13 +693,26 @@ def _engine_family(graph: Dict[str, Any]) -> str:
     return "generic"
 
 
-def _tags(graph: Dict[str, Any], engine: str) -> List[str]:
+def _tags(graph: Dict[str, Any], engine: str, source: str = "") -> List[str]:
     tags = [_ENGINE_LABELS[engine]] if engine in _ENGINE_LABELS else []
     if engine == "minimax_h3":
         if _class_ids(graph, H3_I2V_NODE):
             tags.append("尾段续写" if _class_ids(graph, "LoadVideo") else "多关键帧")
         else:
             tags.append("参考图" if _class_ids(graph, "LoadImage") else "文生视频")
+    elif engine == "ltx25":
+        if _class_ids(graph, "LoadAudio"):
+            tags.append("音频驱动")
+        elif _class_ids(graph, "LoadVideo"):
+            tags.append("视频编辑")
+        elif _class_ids(graph, "SaveAudioAdvanced"):
+            tags.append("文生音频")
+        else:
+            tags.append("图生视频" if _class_ids(graph, "LoadImage") else "文生视频")
+        if _class_ids(graph, "LTXVAudioVAEDecode"):
+            tags.append("音画同步")
+        if _class_ids(graph, "LTXVLatentUpsampler"):
+            tags.append("2x 放大")
     models = " ".join(m["name"].lower() for m in required_models(graph) if m["folder"] == "diffusion_models")
     if "int8" in models:
         tags.append("INT8")
@@ -672,7 +724,7 @@ def _tags(graph: Dict[str, Any], engine: str) -> List[str]:
         tags.append("SeedVR2 精修")
     if _class_ids(graph, *_LORA_NODES):
         tags.append("LoRA")
-    tags.append("Drawing Studio")
+    tags.append("Colab Web" if source == "colab-web" else "Drawing Studio")
     return tags
 
 
@@ -689,9 +741,9 @@ def workflow_meta_from_record(record: Dict[str, Any]) -> Optional[Dict[str, Any]
     if not slug or not isinstance(graph, dict) or not any(True for _ in _nodes(graph)):
         return None
     mapping = parse_mapping(record.get("mapping"), graph)
-    engine = _engine_family(graph)
+    engine = record.get("engine_family") or _engine_family(graph)
     h3_nodes = h3_video_nodes(graph)
-    if h3_nodes and "frames" not in mapping:
+    if engine == "minimax_h3" and h3_nodes and "frames" not in mapping:
         mapping["frames"] = [f"{node_id}.length" for node_id in h3_nodes]
     if "shift" not in mapping:
         # Flow-matching image models take their shift from this node even where the file omits it.
@@ -708,22 +760,26 @@ def workflow_meta_from_record(record: Dict[str, Any]) -> Optional[Dict[str, Any]
         baked = _baked_value(graph, mapping.get(key, []))
         if baked is not None:
             defaults[key] = baked
-    if engine == "minimax_h3":
+    if engine in ("minimax_h3", "ltx25", "pi_h3", "h3_pose") and "frames" in mapping:
         defaults["fps"] = 24
     elif engine == "moss":
         unets = " ".join(m["name"].lower() for m in required_models(graph) if m["folder"] == "diffusion_models")
         defaults["moss_variant"] = "sft" if "moss_image_sft" in unets else "base"
 
+    defaults.update(record.get("defaults") or {})
     is_video = any(node.get("class_type") in _VIDEO_OUTPUT_NODES for _, node, _ in _nodes(graph))
     return {
         "slug": slug,
         "name": str(record.get("name") or slug),
-        "category": "video" if is_video else "image",
+        "category": record.get("category") or ("video" if is_video else "image"),
         "engine_family": engine,
         "description": str(record.get("import_notes") or ""),
         "default_params": defaults,
         "lora_slots": lora_slots(graph),
-        "tags": _tags(graph, engine),
+        "tags": list(dict.fromkeys([*_tags(graph, engine, str(record.get("source") or "")), *record.get("tags", [])])),
+        "source": record.get("source", ""),
+        "downloads": record.get("downloads", {}),
+        "plugins": record.get("plugins", []),
         "bundled_graph": graph,
         "param_mapping": mapping,
     }

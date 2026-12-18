@@ -17,6 +17,27 @@ notebooks:
     health_path: /system_stats
     requires_drive: true
     startup_cells: [1, 2, 3, 4, 6]
+    # Applied once Colab has assigned the card (a fallback launch gets the profile of the GPU it got);
+    # values the user changed from the notebook defaults for this launch are kept.
+    gpu_params:
+      G4:
+        LTX25_VARIANT: "distilled-bf16 (推荐: 极速满血, 约68GB含Gemma4)"
+        VRAM_MODE: "auto (推荐：智能充分利用 96GB，切换模型不易 OOM)"
+      H100:
+        LTX25_VARIANT: "distilled-bf16 (推荐: 极速满血, 约68GB含Gemma4)"
+        VRAM_MODE: "auto (推荐：智能充分利用 96GB，切换模型不易 OOM)"
+      A100:
+        LTX25_VARIANT: "distilled-int8 (省空间量化版)"
+        WAN22_14B_PRECISION: "fp8_scaled (省空间省显存, 约28GB)"
+        HUNYUAN15_PRECISION: "fp8_scaled (更省空间)"
+        MINIMAX_H3_PRECISION: "pruned_fp8_scaled (精简FP8, 19.5GB, A100/cu128兼容性最佳)"
+        VRAM_MODE: "auto (推荐：智能充分利用 96GB，切换模型不易 OOM)"
+      L4:
+        LTX25_VARIANT: "distilled-int8 (省空间量化版)"
+        WAN22_14B_PRECISION: "fp8_scaled (省空间省显存, 约28GB)"
+        HUNYUAN15_PRECISION: "fp8_scaled (更省空间)"
+        MINIMAX_H3_PRECISION: "pruned_fp8_scaled (精简FP8, 19.5GB, A100/cu128兼容性最佳)"
+        VRAM_MODE: "--lowvram (低显存兼容模式)"
     actions:
       - name: download_custom_lora
         label: "下载自定义 LoRA / 模型"
@@ -50,9 +71,9 @@ notebooks:
         exposed_params: [ACTION, CONFIRM_DELETE_LOCAL_MODELS]
       - name: restart_comfyui
         label: "重启 ComfyUI 服务"
-        description: "重新执行 Cell 6 启动 ComfyUI 服务与公网隧道。"
+        description: "重新执行 Cell 6，等待 ComfyUI 就绪；访问通道与空闲关机由控制台管理。"
         cells: [6]
-        exposed_params: [ACCESS_METHOD, VRAM_MODE, ENABLE_FP16_ACCUMULATION, PORT, IDLE_SHUTDOWN_MINUTES]
+        exposed_params: [VRAM_MODE, ENABLE_FP16_ACCUMULATION]
 
   LlamaCPP_H100_GGUF_Station.ipynb:
     title: "llama.cpp H100 GGUF 大模型工作站"

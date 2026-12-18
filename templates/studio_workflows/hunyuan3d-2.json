@@ -1,0 +1,137 @@
+{
+  "id": "hunyuan3d-2",
+  "name": "Hunyuan3D 2 · 单图建模",
+  "source": "colab-web",
+  "engine_family": "hunyuan3d",
+  "category": "model",
+  "workflow": {
+    "1": {
+      "class_type": "ImageOnlyCheckpointLoader",
+      "inputs": {
+        "ckpt_name": "hunyuan3d-dit-v2_fp16.safetensors"
+      }
+    },
+    "2": {
+      "class_type": "LoadImage",
+      "inputs": {
+        "image": ""
+      }
+    },
+    "3": {
+      "class_type": "CLIPVisionEncode",
+      "inputs": {
+        "clip_vision": [
+          "1",
+          1
+        ],
+        "image": [
+          "2",
+          0
+        ],
+        "crop": "center"
+      }
+    },
+    "4": {
+      "class_type": "Hunyuan3Dv2Conditioning",
+      "inputs": {
+        "clip_vision_output": [
+          "3",
+          0
+        ]
+      }
+    },
+    "5": {
+      "class_type": "ModelSamplingAuraFlow",
+      "inputs": {
+        "model": [
+          "1",
+          0
+        ],
+        "shift": 1.0
+      }
+    },
+    "6": {
+      "class_type": "EmptyLatentHunyuan3Dv2",
+      "inputs": {
+        "resolution": 3072,
+        "batch_size": 1
+      }
+    },
+    "20": {
+      "class_type": "KSampler",
+      "inputs": {
+        "model": [
+          "5",
+          0
+        ],
+        "latent_image": [
+          "6",
+          0
+        ],
+        "positive": [
+          "4",
+          0
+        ],
+        "negative": [
+          "4",
+          1
+        ],
+        "seed": 1,
+        "steps": 20,
+        "cfg": 8,
+        "sampler_name": "euler",
+        "scheduler": "normal",
+        "denoise": 1.0
+      }
+    },
+    "7": {
+      "class_type": "VAEDecodeHunyuan3D",
+      "inputs": {
+        "samples": [
+          "20",
+          0
+        ],
+        "vae": [
+          "1",
+          2
+        ],
+        "num_chunks": 8000,
+        "octree_resolution": 256
+      }
+    },
+    "8": {
+      "class_type": "VoxelToMesh",
+      "inputs": {
+        "voxel": [
+          "7",
+          0
+        ],
+        "algorithm": "surface net",
+        "threshold": 0.6
+      }
+    },
+    "99": {
+      "class_type": "SaveGLB",
+      "inputs": {
+        "mesh": [
+          "8",
+          0
+        ],
+        "filename_prefix": "3d/Studio"
+      }
+    }
+  },
+  "mapping": {
+    "image": "2.image",
+    "seed": "20.seed",
+    "steps": "20.steps",
+    "cfg": "20.cfg",
+    "sampler": "20.sampler_name",
+    "scheduler": "20.scheduler"
+  },
+  "defaults": {},
+  "downloads": {
+    "checkpoints/hunyuan3d-dit-v2_fp16.safetensors": "https://huggingface.co/Comfy-Org/hunyuan3D_2.0_repackaged/resolve/main/split_files/hunyuan3d-dit-v2_fp16.safetensors"
+  },
+  "import_notes": "输入单物体图片，输出可下载的 GLB 几何模型。"
+}

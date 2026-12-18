@@ -394,6 +394,8 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(data),
     }),
+  importSpeechClip: (id: string, project: string) =>
+    request<GalleryAssetResponse>(`/api/studio/gallery/speech/${encodeURIComponent(id)}?project_id=${encodeURIComponent(project)}`, { method: 'POST' }),
   listSpeechClips: (limit = 50) => request<SpeechClipResponse[]>(`/api/speech/clips?limit=${limit}`),
   deleteSpeechClip: (id: string) =>
     request<unknown>(`/api/speech/clips/${encodeURIComponent(id)}`, { method: 'DELETE' }),
@@ -605,6 +607,10 @@ export const api = {
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return request<GalleryAssetResponse[]>(`/api/studio/gallery${suffix}`);
   },
+  editGalleryVideo: (clips: { asset_id: string; start_sec: number; duration_sec: number }[], speed: number, projectId?: string) =>
+    request<GalleryAssetResponse>('/api/studio/gallery/edit', {
+      method: 'POST', body: JSON.stringify({ clips, speed, project_id: projectId }),
+    }),
   uploadGalleryAsset: (file: File, opts?: { project_id?: string; kind?: string; prompt?: string }) => {
     const fd = new FormData();
     fd.append('file', file);

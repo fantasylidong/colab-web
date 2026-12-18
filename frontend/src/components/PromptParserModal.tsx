@@ -9,6 +9,7 @@ interface PromptParserModalProps {
   open: boolean;
   onClose: () => void;
   workflowSlug: string;
+  options?: Partial<StudioTaskCreateRequest>;
   projectId: string | null;
   runtimeId: string | null;
   accountId: string;
@@ -29,6 +30,7 @@ export const PromptParserModal: React.FC<PromptParserModalProps> = ({
   open,
   onClose,
   workflowSlug,
+  options,
   projectId,
   runtimeId,
   accountId,
@@ -66,6 +68,7 @@ export const PromptParserModal: React.FC<PromptParserModalProps> = ({
     setSubmitting(true);
     try {
       const payload: StudioTaskCreateRequest[] = shots.map((s) => ({
+        ...options,
         workflow_slug: workflowSlug,
         project_id: projectId,
         runtime_id: runtimeId,

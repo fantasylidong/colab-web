@@ -1,0 +1,187 @@
+{
+  "id": "wan22-5b-fun-inpaint",
+  "name": "Wan2.2 5B · Fun Inpaint · 首尾帧",
+  "source": "colab-web",
+  "engine_family": "wan22",
+  "category": "video",
+  "workflow": {
+    "2": {
+      "class_type": "CLIPLoader",
+      "inputs": {
+        "clip_name": "umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+        "type": "wan",
+        "device": "default"
+      }
+    },
+    "3": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "wan2.2_vae.safetensors"
+      }
+    },
+    "4": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "clip": [
+          "2",
+          0
+        ],
+        "text": ""
+      }
+    },
+    "5": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "clip": [
+          "2",
+          0
+        ],
+        "text": ""
+      }
+    },
+    "1": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "wan2.2_fun_inpaint_5B_bf16.safetensors",
+        "weight_dtype": "default"
+      }
+    },
+    "6": {
+      "class_type": "LoadImage",
+      "inputs": {
+        "image": ""
+      }
+    },
+    "7": {
+      "class_type": "LoadImage",
+      "inputs": {
+        "image": ""
+      }
+    },
+    "10": {
+      "class_type": "WanFunInpaintToVideo",
+      "inputs": {
+        "start_image": [
+          "6",
+          0
+        ],
+        "end_image": [
+          "7",
+          0
+        ],
+        "width": 960,
+        "height": 544,
+        "length": 81,
+        "batch_size": 1,
+        "vae": [
+          "3",
+          0
+        ],
+        "positive": [
+          "4",
+          0
+        ],
+        "negative": [
+          "5",
+          0
+        ]
+      }
+    },
+    "16": {
+      "class_type": "ModelSamplingSD3",
+      "inputs": {
+        "model": [
+          "1",
+          0
+        ],
+        "shift": 8.0
+      }
+    },
+    "20": {
+      "class_type": "KSampler",
+      "inputs": {
+        "model": [
+          "16",
+          0
+        ],
+        "latent_image": [
+          "10",
+          2
+        ],
+        "positive": [
+          "10",
+          0
+        ],
+        "negative": [
+          "10",
+          1
+        ],
+        "seed": 1,
+        "steps": 20,
+        "cfg": 6,
+        "sampler_name": "uni_pc",
+        "scheduler": "simple",
+        "denoise": 1.0
+      }
+    },
+    "90": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": [
+          "20",
+          0
+        ],
+        "vae": [
+          "3",
+          0
+        ]
+      }
+    },
+    "93": {
+      "class_type": "CreateVideo",
+      "inputs": {
+        "images": [
+          "90",
+          0
+        ],
+        "fps": 24,
+        "bit_depth": 8
+      }
+    },
+    "99": {
+      "class_type": "SaveVideo",
+      "inputs": {
+        "video": [
+          "93",
+          0
+        ],
+        "filename_prefix": "video/Studio",
+        "format": "mp4",
+        "format.codec": "h264"
+      }
+    }
+  },
+  "mapping": {
+    "prompt": "4.text",
+    "negative_prompt": "5.text",
+    "width": "10.width",
+    "height": "10.height",
+    "frames": "10.length",
+    "image": "6.image",
+    "last_image": "7.image",
+    "seed": "20.seed",
+    "steps": "20.steps",
+    "cfg": "20.cfg",
+    "sampler": "20.sampler_name",
+    "scheduler": "20.scheduler"
+  },
+  "defaults": {
+    "fps": 24
+  },
+  "downloads": {
+    "text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors": "https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged/resolve/main/split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+    "vae/wan2.2_vae.safetensors": "https://huggingface.co/Comfy-Org/Wan_2.2_ComfyUI_Repackaged/resolve/main/split_files/vae/wan2.2_vae.safetensors",
+    "diffusion_models/wan2.2_fun_inpaint_5B_bf16.safetensors": "https://huggingface.co/Comfy-Org/Wan_2.2_ComfyUI_Repackaged/resolve/main/split_files/diffusion_models/wan2.2_fun_inpaint_5B_bf16.safetensors"
+  },
+  "import_notes": "用两张图片生成过渡视频，并非视频蒙版修复。"
+}

@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import yaml
 
 from ..config import get_settings
+from . import studio_profiles
 from ..schemas import NotebookActionInfo, NotebookInfo, NotebookParamField
 
 logger = logging.getLogger(__name__)
@@ -260,6 +261,49 @@ def _extract_intro_title_and_desc(cells: List[Dict[str, Any]], fallback_title: s
     return title, description
 
 
+def _managed_comfy_launch(lines: List[str]) -> List[str]:
+    """Adapt the external video station's interactive launcher, never the source notebook.
+
+    Its stdout loop returns only *after* ComfyUI stops. Colab Web needs the opposite:
+    start the same command, wait for HTTP readiness, then return so SSH can connect.
+    The control plane already provides ingress and owns the runtime's idle timer.
+    """
+    source = "".join(lines)
+    if "rc = comfy_proc.wait()" not in source:
+        return lines
+    setup, marker, rest = source.partition("\nmethod = ACCESS_METHOD.split(")
+    _, cmd, rest = rest.partition("\ncomfy_cmd = [")
+    options, end, _ = rest.partition("\ndef get_public_ipv4(")
+    if not (marker and cmd and end):
+        raise ValueError("Unrecognized ComfyUI foreground launcher; check the video station notebook version")
+    # Keep model paths, cleanup and all notebook-specific CLI flags, but not the interactive
+    # tunnel, stdout reader or auto-unassign loop. A pipe with no reader can block inference.
+    launch = """
+_cw_log = Path("/tmp/colab_web_comfyui.log")
+print("[Colab Web] Starting ComfyUI:", " ".join(comfy_cmd), flush=True)
+with _cw_log.open("w") as _log:
+    comfy_proc = subprocess.Popen(comfy_cmd, cwd=str(comfy_dir), stdin=subprocess.DEVNULL,
+                                  stdout=_log, stderr=subprocess.STDOUT, start_new_session=True)
+_cw_deadline = time.monotonic() + 300
+while True:
+    if comfy_proc.poll() is not None:
+        print(_cw_log.read_text(errors="replace")[-2000:])
+        raise RuntimeError(f"ComfyUI exited before startup (exit={comfy_proc.returncode})")
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/system_stats", timeout=2) as _resp:
+            if _resp.status == 200 and "system" in json.load(_resp):
+                break
+    except (OSError, ValueError):
+        pass
+    if time.monotonic() >= _cw_deadline:
+        comfy_proc.terminate()
+        raise TimeoutError(f"ComfyUI did not become ready on port {PORT} within 300s; see {_cw_log}")
+    time.sleep(1)
+print(f"[Colab Web] ComfyUI ready on port {PORT}", flush=True)
+"""
+    return (setup + cmd + options + launch).splitlines(keepends=True)
+
+
 class NotebookEngine:
     """Discovers, inspects, uploads, and non-destructively patches Colab .ipynb notebooks."""
 
@@ -401,6 +445,16 @@ class NotebookEngine:
                     )
                 )
 
+        known_params = {pf.name for pf in params}
+        gpu_params: Dict[str, Dict[str, Any]] = {}
+        raw_gpu_params = manifest.get("gpu_params")
+        if isinstance(raw_gpu_params, dict):
+            for gpu, values in raw_gpu_params.items():
+                if isinstance(values, dict):
+                    gpu_params[str(gpu).strip().upper()] = {
+                        str(k): v for k, v in values.items() if str(k) in known_params
+                    }
+
         service_type = str(manifest.get("service_type") or _infer_service_type(filename))
         return NotebookInfo(
             id=stem,
@@ -418,6 +472,7 @@ class NotebookEngine:
             cell_count=len(cells),
             params=params,
             actions=actions,
+            gpu_params=gpu_params,
         )
 
     def list_notebooks(self) -> List[NotebookInfo]:
@@ -493,6 +548,22 @@ class NotebookEngine:
         manifests, _ = self._load_manifests()
         return self._parse_notebook_file(dest_path, manifests)
 
+    @staticmethod
+    def validate_studio_station(nb: NotebookInfo, slugs: List[str], mount_drive: bool, install_plugins: bool) -> None:
+        """Fail before requesting paid hardware if the external notebook no longer matches."""
+        cells = json.loads(Path(nb.path).read_text(encoding='utf-8'))['cells']
+        if len(cells) <= 6 or any(cells[i].get('cell_type') != 'code' for i in nb.startup_cells):
+            raise ValueError('视频站启动单元版本不匹配')
+        if not mount_drive:
+            studio_profiles.patch_local_storage(_cell_source_lines(cells[2]))
+        if install_plugins and studio_profiles.extra_plugins(slugs):
+            if 'def pip_install_safe_requirements(' not in ''.join(_cell_source_lines(cells[3])):
+                raise ValueError('视频站插件安装单元版本不匹配')
+        studio_profiles.patch_downloads(_cell_source_lines(cells[4]), slugs)
+        launch = _cell_source_lines(cells[6])
+        if _managed_comfy_launch(launch) is launch:
+            raise ValueError('视频站启动脚本版本不匹配')
+
     def build_patched_notebook(
         self,
         notebook_id: str,
@@ -501,6 +572,9 @@ class NotebookEngine:
         output_path: Path,
         selected_cells: Optional[List[int]] = None,
         skip_drive_mount: bool = False,
+        studio_workflows: Optional[List[str]] = None,
+        studio_install_plugins: bool = False,
+        studio_mount_drive: bool = True,
     ) -> Path:
         nb_info = self.get_notebook(notebook_id)
         original_path = Path(nb_info.path)
@@ -517,6 +591,12 @@ class NotebookEngine:
                 chosen_indices.append(idx)
 
         param_overrides = params or {}
+        if studio_workflows:
+            if not studio_mount_drive:
+                skip_drive_mount = True
+            param_overrides = studio_profiles.station_params(nb_info, studio_workflows, param_overrides, studio_mount_drive)
+            # Keep credential-like notebook defaults out of the generated launch copy.
+            param_overrides.update(HF_TOKEN='', NGROK_AUTHTOKEN='')
         new_cells: List[Dict[str, Any]] = []
 
         # Prepend Cell 0 for isolated environment variable injection
@@ -613,6 +693,15 @@ class NotebookEngine:
                         continue
 
                     updated_lines.append(raw_line)
+                if nb_info.id == studio_profiles.STATION and studio_workflows:
+                    if idx == 2 and not studio_mount_drive:
+                        updated_lines = studio_profiles.patch_local_storage(updated_lines)
+                    if idx == 3 and studio_install_plugins:
+                        updated_lines.extend(studio_profiles.plugin_setup(studio_workflows))
+                    if idx == 4:
+                        updated_lines = studio_profiles.patch_downloads(updated_lines, studio_workflows)
+                if nb_info.id == studio_profiles.STATION and idx == 6:
+                    updated_lines = _managed_comfy_launch(updated_lines)
                 # `colab exec` exits 0 even when a cell raised, so each cell announces that it ran to
                 # its end; a missing announcement is how a failed cell is detected.
                 if not "".join(updated_lines).lstrip().startswith("%%"):

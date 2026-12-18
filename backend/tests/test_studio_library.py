@@ -24,6 +24,7 @@ from app.services.studio_library import (
     parse_mapping,
     required_models,
     wire_h3_media,
+    wire_ltx_first_frame,
 )
 from app.services.studio_service import apply_loras_to_graph, studio_service
 
@@ -46,19 +47,37 @@ async def frozen_graph(db_session, task_id: str) -> Dict[str, Any]:
 
 
 def test_every_bundled_workflow_is_runnable_and_fully_mapped() -> None:
-    assert len(BUNDLED) >= 31
+    assert len(BUNDLED) >= 91
     for slug, meta in BUNDLED.items():
         graph, mapping = meta["bundled_graph"], meta["param_mapping"]
         assert graph_is_executable(graph), slug
-        assert {"prompt", "seed", "steps", "width", "height"} <= set(mapping), slug
+        assert mapping, slug
+        if meta["source"] != "colab-web":
+            assert {"prompt", "seed", "width", "height", "steps"} <= set(mapping), slug
+        classes = {n["class_type"] for n in graph.values()}
+        if "KSampler" in classes and meta["engine_family"] != 'video_post':
+            assert {"steps", "seed", "cfg"} <= mapping.keys(), slug
+        if "LoadAudio" in classes:
+            assert "audio" in mapping, slug
+        if "LoadVideo" in classes and meta["source"] == "colab-web":
+            assert "source_video" in mapping, slug
         for targets in mapping.values():
             for target in targets:
                 node_id, input_name = target.split(".", 1)
                 assert node_id in graph, f"{slug}: {target}"
                 # Media loaders and the H3 frame count are inputs of the node they name.
                 assert input_name in graph[node_id]["inputs"], f"{slug}: {target}"
-        assert meta["category"] == ("video" if meta["engine_family"] == "minimax_h3" else "image"), slug
-        assert meta["default_params"]["width"] and meta["default_params"]["steps"], slug
+        if "SaveGLB" in classes:
+            assert meta["category"] == "model"
+        elif "SaveVideo" in classes or "VHS_VideoCombine" in classes:
+            assert meta["category"] == "video", slug
+        elif "SaveAudioAdvanced" in classes:
+            assert meta["category"] == "audio", slug
+        else:
+            assert meta["category"] == "image", slug
+        for key in ("width", "height", "steps", "frames"):
+            if key in mapping:
+                assert meta["default_params"].get(key), (slug, key)
         assert required_models(graph), slug
 
     assert BUNDLED["h3-fl2va-keyframes-8step-bf16"]["param_mapping"]["frames"] == ["20.length"]
@@ -570,3 +589,115 @@ async def test_importing_a_workflow_with_its_own_mapping(
     sent = await frozen_graph(db_session, task["id"])
     assert sent["4"]["inputs"]["steps"] == 30 and sent["3"]["inputs"]["steps"] == 4
     assert sent["3"]["inputs"]["seed"] == sent["4"]["inputs"]["seed"] == 5 and sent["2"]["inputs"]["text"] == "a fox"
+
+
+# ---------- LTX-2.5 ----------
+
+
+def test_ltx_workflows_are_two_pass_audio_video_graphs() -> None:
+    for prec in ("bf16", "int8"):
+        for mode in ("t2v", "i2v"):
+            meta = BUNDLED[f"ltx25-{mode}-distilled-{prec}"]
+            graph = meta["bundled_graph"]
+            assert meta["engine_family"] == "ltx25" and meta["category"] == "video"
+            assert meta["default_params"] == {"width": 1280, "height": 704, "frames": 121, "sampler": "euler_ancestral", "fps": 24}
+            assert {"LTX-2.5", "音画同步", "2x 放大", "Colab Web", prec.upper()} <= set(meta["tags"])
+            assert "Drawing Studio" not in meta["tags"]
+            assert ("image" in meta["param_mapping"]) == (mode == "i2v")
+            folders = {(m["folder"], m["name"]) for m in required_models(graph)}
+            assert ("latent_upscale_models", "ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors") in folders
+            assert any(f == "diffusion_models" and prec in n for f, n in folders)
+            # The first pass samples at half the output size; the upscaler brings it back.
+            assert graph["14"]["inputs"]["width"] == ["12", 1] and graph["12"]["inputs"]["values.a"] == ["10", 0]
+            # Both passes condition on the first frame in image-to-video.
+            assert (graph["20"]["inputs"]["video_latent"][0], graph["30"]["inputs"]["video_latent"][0]) == (
+                ("19", "28") if mode == "i2v" else ("14", "27")
+            )
+
+
+def test_ltx_first_frame_wiring() -> None:
+    graph = graph_of("ltx25-i2v-distilled-bf16")
+    notes = wire_ltx_first_frame(graph, ["a.png", "b.png"])
+    assert graph["16"]["inputs"]["image"] == "a.png"
+    assert any("其余 1 张" in note for note in notes)
+    with pytest.raises(WorkflowBuildError, match="首帧"):
+        wire_ltx_first_frame(graph_of("ltx25-i2v-distilled-bf16"), [])
+    text = graph_of("ltx25-t2v-distilled-bf16")
+    assert wire_ltx_first_frame(text, []) == [] and text == graph_of("ltx25-t2v-distilled-bf16")
+
+
+@pytest.mark.asyncio
+async def test_ltx_task_aligns_size_and_frames(client: httpx.AsyncClient, admin_headers: Dict[str, str], db_session) -> None:
+    resp = await client.post(
+        "/api/studio/tasks",
+        headers=admin_headers,
+        json={
+            "workflow_slug": "ltx25-t2v-distilled-int8",
+            "prompt": "waves crash on a black sand beach, gulls cry",
+            "negative_prompt": "blurry",
+            "width": 1000,
+            "height": 560,
+            "frames": 100,
+            "steps": 30,
+            "cfg": 4.0,
+            "seed": 7,
+        },
+    )
+    task = resp.json()
+    graph = await frozen_graph(db_session, task["id"])
+    assert (graph["10"]["inputs"]["value"], graph["11"]["inputs"]["value"]) == (1024, 576)
+    assert graph["14"]["inputs"]["length"] == 105 and graph["15"]["inputs"]["frames_number"] == 105
+    assert graph["6"]["inputs"]["text"] == "waves crash on a black sand beach, gulls cry"
+    assert graph["7"]["inputs"]["text"] == "blurry" and graph["21"]["inputs"]["noise_seed"] == 7
+    assert graph["24"]["inputs"]["sigmas"].startswith("1.0, 0.99375")  # steps cannot change the schedule
+    assert "steps" not in task["params_snapshot"] and "cfg" not in task["params_snapshot"]
+    assert any("8k+1" in note for note in task["alignment_notes"])
+
+
+@pytest.mark.asyncio
+async def test_bundled_ltx_i2v_dispatch_uploads_the_first_frame(
+    client: httpx.AsyncClient, admin_headers: Dict[str, str], db_session, test_settings, fake_comfy: FakeComfyUI
+) -> None:
+    runtime = await _comfy_runtime(client, admin_headers, db_session)
+    test_settings.colab_provider = "real"
+    graph = BUNDLED["ltx25-i2v-distilled-bf16"]["bundled_graph"]
+    fake_comfy.object_info = {n["class_type"]: {"input": {"required": {}}} for n in graph.values()}
+    comfyui_service._object_info_cache.clear()
+
+    body = {"workflow_slug": "ltx25-i2v-distilled-bf16", "prompt": "she smiles", "runtime_id": runtime.id}
+    missing = (await client.post("/api/studio/tasks", headers=admin_headers, json=body)).json()
+    assert missing["status"] == "failed" and "首帧" in missing["error_message"]
+
+    upload = await client.post(
+        "/api/studio/gallery/upload", headers=admin_headers, files={"file": ("face.png", b"fake bytes", "image/png")}
+    )
+    image_id = upload.json()["id"]
+    done = (
+        await client.post(
+            "/api/studio/tasks", headers=admin_headers, json={**body, "reference_asset_ids": [image_id]}
+        )
+    ).json()
+    assert done["status"] == "completed", done["error_message"]
+    sent = fake_comfy.prompts[-1]
+    assert sent["16"]["inputs"]["image"] == f"{image_id}_face.png"
+    assert any("首帧" in note for note in done["alignment_notes"])
+
+
+def test_sync_keeps_workflows_written_for_colab_web(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+    import sys
+
+    here = Path(__file__).resolve().parents[2] / "templates" / "studio_workflows"
+    work = tmp_path / "studio_workflows"
+    work.mkdir()
+    shutil.copy(here / "sync.py", work / "sync.py")
+    shutil.copy(here / "ltx25-t2v-distilled-bf16.json", work / "ltx25-t2v-distilled-bf16.json")
+    (work / "old-upstream.json").write_text(json.dumps({"id": "old-upstream", "workflow": {}}), encoding="utf-8")
+    upstream = tmp_path / "upstream" / "workflows"
+    upstream.mkdir(parents=True)
+    (upstream / "new.json").write_text(
+        json.dumps({"id": "new", "workflow": {"1": {"class_type": "KSampler", "inputs": {}}}}), encoding="utf-8"
+    )
+    subprocess.run([sys.executable, str(work / "sync.py"), str(upstream.parent)], check=True, capture_output=True)
+    assert sorted(p.name for p in work.glob("*.json")) == ["ltx25-t2v-distilled-bf16.json", "new.json"]

@@ -7,7 +7,8 @@
 Each ``workflows/*.json`` of that project is copied here with only the fields Colab Web reads:
 the API-format node graph, the parameter mapping and the notes. ``source_workflow`` (a verbatim
 duplicate of ``workflow``) and the per-install bookkeeping fields are dropped. Files that vanished
-upstream are removed, so the directory always mirrors one upstream release.
+upstream are removed, so the directory always mirrors one upstream release; workflows written for
+Colab Web itself (``"source": "colab-web"``) are left alone.
 """
 from __future__ import annotations
 
@@ -52,10 +53,16 @@ def main() -> int:
             continue
         slim = {key: record[key] for key in KEEP_FIELDS if key in record}
         target = HERE / f"{record['id']}.json"
+        if target.parent != HERE or target.is_symlink():
+            raise ValueError(f"Invalid workflow id: {record['id']}")
+        if target.exists() and json.loads(target.read_text(encoding="utf-8")).get("source") == "colab-web":
+            raise ValueError(f"Refusing to replace first-party workflow {target.name}")
         target.write_text(json.dumps(slim, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         written.append(target.name)
 
     for stale in sorted(set(p.name for p in HERE.glob("*.json")) - set(written)):
+        if json.loads((HERE / stale).read_text(encoding="utf-8")).get("source") == "colab-web":
+            continue
         (HERE / stale).unlink()
         print(f"removed {stale} (no longer upstream)")
 

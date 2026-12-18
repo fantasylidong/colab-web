@@ -206,7 +206,8 @@ export const App: React.FC = () => {
           />
         )}
 
-        {activeTab === 'studio' && <StudioPage accounts={accounts} runtimes={runtimes} />}
+        {activeTab === 'studio' && <StudioPage accounts={accounts} runtimes={runtimes} savedSecrets={savedSecrets}
+          notebooks={notebooks} onRefresh={refreshLiveState} mock={authStatus.provider_mode === 'mock'} />}
 
         {activeTab === 'speech' && (
           <SpeechPage conversations={conversations} notebooks={notebooks} onNavigate={setActiveTab} />

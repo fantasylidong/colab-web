@@ -5,6 +5,8 @@ import copy
 import json
 import secrets
 import time
+from contextlib import nullcontext
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote, urlencode
 
@@ -232,7 +234,7 @@ class ComfyUIService:
             dev = devices[0]
             if isinstance(dev, dict):
                 gpu_name = str(dev.get("name") or "")
-                if dev.get("vram_free"):
+                if dev.get("vram_free") is not None:
                     vram_free_mb = int(dev["vram_free"]) // (1024 * 1024)
                 if dev.get("vram_total"):
                     vram_total_mb = int(dev["vram_total"]) // (1024 * 1024)
@@ -392,6 +394,24 @@ class ComfyUIService:
         resp.raise_for_status()
         return resp.content
 
+    async def save_forwarded_video(self, url: str, dest: Path) -> int:
+        """Stream a private SSH-forwarded /view response to disk, never following redirects."""
+        client = nullcontext(self._http_client) if self._http_client else httpx.AsyncClient(trust_env=False)
+        async with client as http:
+            async with http.stream("GET", url, follow_redirects=False, timeout=120) as resp:
+                resp.raise_for_status()
+                output = dest.open("xb")
+                try:
+                    with output:
+                        async for chunk in resp.aiter_bytes(256 * 1024):
+                            await asyncio.to_thread(output.write, chunk)
+                        if not output.tell():
+                            raise ValueError("ComfyUI returned an empty video")
+                        return output.tell()
+                except (Exception, asyncio.CancelledError):
+                    dest.unlink(missing_ok=True)
+                    raise
+
     async def queue_workflow(
         self,
         db: AsyncSession,
@@ -540,6 +560,9 @@ class ComfyUIService:
                             ("gifs", "gif"),
                             ("images", "image"),
                             ("audio", "audio"),
+                            ("3d", "model"),
+                            ("mesh", "model"),
+                            ("files", "file"),
                         ):
                             items = node_out.get(key)
                             if not isinstance(items, list):
@@ -547,7 +570,20 @@ class ComfyUIService:
                             for item in items:
                                 if not isinstance(item, dict) or not item.get("filename"):
                                     continue
+                                # LoadVideo echoes its input under `images`. It is neither an
+                                # artifact to archive nor evidence that the job has finished.
+                                if item.get("type") == "input":
+                                    continue
                                 fname = str(item["filename"])
+                                # SaveVideo can return its MP4 under `images` (VHS uses `gifs`).
+                                # The gallery uses kind to choose the player and reference slots.
+                                media_kind = kind
+                                if fname.lower().endswith((".mp4", ".webm", ".mov", ".mkv")):
+                                    media_kind = "video"
+                                elif fname.lower().endswith((".wav", ".mp3", ".ogg", ".flac", ".m4a", ".opus", ".aac")):
+                                    media_kind = "audio"
+                                elif fname.lower().endswith(".glb"):
+                                    media_kind = "model"
                                 subfolder = str(item.get("subfolder") or "")
                                 mtype = str(item.get("type") or "output")
                                 qs = urlencode(
@@ -556,7 +592,7 @@ class ComfyUIService:
                                 outputs.append(
                                     ComfyOutputArtifact(
                                         node_id=str(node_id),
-                                        kind=kind,
+                                        kind=media_kind,
                                         filename=fname,
                                         subfolder=subfolder,
                                         media_type=mtype,

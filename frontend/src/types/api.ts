@@ -229,6 +229,9 @@ export interface RuntimeLaunchRequest {
   drive_account_id?: string | null;
   gpu_strategy?: 'strict' | 'fallback';
   gpu_candidates?: string[];
+  studio_workflows?: string[];
+  studio_auto_precision?: boolean;
+  studio_install_plugins?: boolean;
   min_vram_gb?: number;
   auto_retry_on_busy?: boolean;
   retry_interval_seconds?: number;
@@ -746,6 +749,16 @@ export interface StudioWorkflowResponse {
   param_mapping?: Record<string, string[]>;
   /** Model files the stored graph loads, with the ComfyUI models/ sub-folder each belongs in. */
   required_models?: { folder: string; name: string }[];
+  preparation?: {
+    size_step?: number;
+    plugins?: string[];
+    extra_plugins?: string[];
+    gated_repos?: string[];
+    precision_pair?: boolean;
+    t4_candidate?: boolean;
+    verified_on?: string[];
+    verified_chains?: string[];
+  };
   created_at: string;
   updated_at: string;
 }
@@ -782,6 +795,18 @@ export interface StudioTaskCreateRequest {
   loras?: StudioLoraSlot[];
   node_overrides?: Record<string, unknown>;
   auto_dispatch?: boolean;
+  auto_precision?: boolean;
+  media?: Record<string, string>;
+  start_sec?: number;
+  duration_sec?: number;
+  scale_by?: number;
+  bpm?: number;
+  multiplier?: number;
+  lyrics?: string;
+  mask_prompt?: string;
+  tracks?: { x: number; y: number }[][];
+  postprocess?: string[];
+  segment_sec?: number;
 }
 
 export interface StudioTaskResponse {
@@ -796,6 +821,7 @@ export interface StudioTaskResponse {
   status: string;
   prompt: string;
   negative_prompt: string;
+  dispatch_when_ready: boolean;
   params_snapshot: Record<string, unknown>;
   alignment_notes: string[];
   remote_prompt_id: string;

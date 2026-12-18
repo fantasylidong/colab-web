@@ -30,6 +30,8 @@ import type {
   AccountResponse,
   GalleryAssetResponse,
   RuntimeResponse,
+  SavedSecretResponse,
+  NotebookInfo,
   StudioLoraSlot,
   StudioProjectResponse,
   StudioTaskResponse,
@@ -40,11 +42,18 @@ import { Modal } from '../components/Modal';
 import { MossLayoutModal } from '../components/MossLayoutModal';
 import { PromptParserModal } from '../components/PromptParserModal';
 import { StatusBadge } from '../components/StatusBadge';
+import { StudioClipEditor } from '../components/StudioClipEditor';
+import { StudioExecution, STATION, isStudioRuntime } from '../components/StudioExecution';
+import { StudioInputs, goal, inputRoles, optionsFor, reuseRole, type StudioOptions } from '../components/StudioInputs';
 import { useToast } from '../components/Toast';
 
 interface StudioPageProps {
   accounts: AccountResponse[];
   runtimes: RuntimeResponse[];
+  savedSecrets: SavedSecretResponse[];
+  notebooks: NotebookInfo[];
+  onRefresh: () => Promise<void>;
+  mock: boolean;
 }
 
 type StudioSubTab = 'compose' | 'tasks' | 'gallery' | 'workflows';
@@ -69,6 +78,8 @@ const MAX_REFERENCE_ASSETS = 9;
 
 const CATEGORY_LABELS: Record<string, string> = {
   video: '视频生成',
+  model: '3D 模型',
+  audio: '音频生成',
   image: '图像 / 排版',
   upscale: '超分精修',
   inpaint: '局部重绘',
@@ -88,8 +99,14 @@ function alignH3FramesPreview(frames: number): number {
   return Math.min(3592, 5 + 17 * Math.ceil((clamped - 5) / 17));
 }
 
-export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) => {
+function alignLtxFramesPreview(frames: number): number {
+  const clamped = Math.max(9, Math.min(frames, 481));
+  return 1 + 8 * Math.ceil((clamped - 1) / 8);
+}
+
+export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes, savedSecrets, notebooks, onRefresh, mock }) => {
   const toast = useToast();
+  const composeRef = useRef<HTMLFormElement>(null);
   const uploadAssetRef = useRef<HTMLInputElement | null>(null);
 
   const [subTab, setSubTab] = useState<StudioSubTab>('compose');
@@ -101,6 +118,8 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
 
   // Compose state
   const [workflowSlug, setWorkflowSlug] = useState('minimax-h3-fl2va-t2v');
+  const [options, setOptions] = useState<StudioOptions>({});
+  const [purpose, setPurpose] = useState('');
   const [projectId, setProjectId] = useState<string>('');
   const [targetRuntimeId, setTargetRuntimeId] = useState<string>('');
   const [targetAccountId, setTargetAccountId] = useState<string>('');
@@ -156,11 +175,16 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
   const [selectedAssetIds, setSelectedAssetIds] = useState<string[]>([]);
   const [bulkMoveTarget, setBulkMoveTarget] = useState<string>('');
   const [zipping, setZipping] = useState(false);
+  const [editAssets, setEditAssets] = useState<GalleryAssetResponse[]>([]);
+  const selectedVideos = selectedAssetIds.map(id => assets.find(a => a.id === id))
+    .filter((a): a is GalleryAssetResponse => a?.kind === 'video');
 
-  const runningComfyRuntimes = useMemo(
-    () => runtimes.filter((r) => r.status === 'running' && r.service_type === 'comfyui'),
-    [runtimes]
-  );
+  const activeRuntimes = useMemo(() => runtimes.filter(isStudioRuntime), [runtimes]);
+  const targetRuntime = activeRuntimes.find(r => r.id === targetRuntimeId);
+  const accountId = targetRuntime?.account_id || targetAccountId || accounts[0]?.id;
+  const availableRuntime = targetRuntime || activeRuntimes.find(r => r.account_id === accountId && r.status === 'running')
+    || activeRuntimes.find(r => r.account_id === accountId);
+  const visibleWorkflows = workflows.filter(w => !purpose || purpose === goal(w));
 
   const selectedWorkflow = useMemo(
     () => workflows.find((w) => w.slug === workflowSlug) ?? workflows[0] ?? null,
@@ -197,9 +221,35 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
     void loadAll();
   }, [loadAll]);
 
+  // The server owns dispatch and archiving. Only refresh active tasks while this panel is visible.
+  useEffect(() => {
+    if (!tasks.some(t => t.status === 'running' || (t.status === 'queued' && t.runtime_id))) return;
+    let canceled = false;
+    const timer = window.setInterval(async () => {
+      if (document.visibilityState !== 'visible') return;
+      try {
+        const next = await api.listStudioTasks(80);
+        if (canceled) return;
+        if (next.some(t => t.status === 'completed' && tasks.find(old => old.id === t.id)?.status !== 'completed')) {
+          await loadAll();
+        } else setTasks(next);
+      } catch { /* keep the current list, retry on the next tick */ }
+    }, 6000);
+    return () => { canceled = true; window.clearInterval(timer); };
+  }, [tasks, loadAll]);
+
   // Apply defaults when switching workflow
   const selectWorkflow = (wf: StudioWorkflowResponse) => {
     setWorkflowSlug(wf.slug);
+    if (purpose && goal(wf) !== purpose) setPurpose('');
+    setOptions(optionsFor(wf));
+    setSeed('');
+    setRifeFps(0);
+    setCrf(18);
+    if (wf.preparation?.size_step) {
+      setReferenceAssets([]);
+      setMaskAsset(null);
+    }
     const d = wf.default_params || {};
     if (typeof d.width === 'number') setWidth(d.width);
     if (typeof d.height === 'number') setHeight(d.height);
@@ -220,30 +270,56 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
     );
   };
 
-  const handleSubmitTask = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedWorkflow) return;
-    if (!prompt.trim() && selectedWorkflow.category !== 'upscale') {
+  const validateTask = () => {
+    if (!selectedWorkflow || submitting) return false;
+    if (!prompt.trim() && showPrompt && selectedWorkflow.category !== 'upscale') {
       toast.warning('请填写正向提示词（或使用 MOSS 排版 / 分镜批量解析器）');
       return;
     }
+    if (inputRoles(selectedWorkflow).some(role => !options.media?.[role])) {
+      toast.warning('请先选择或上传所需素材');
+      return;
+    }
+    if (mapping.tracks && (!options.tracks?.length || options.tracks.some(path => path.length < 2))) {
+      toast.warning('请在首帧上绘制轨迹，每条至少两个点');
+      return;
+    }
+    if (options.segment_sec && (!options.duration_sec || options.duration_sec > 32 * options.segment_sec)) {
+      toast.warning('分段需要指定总时长，且不能超过 32 段');
+      return;
+    }
+    if (composeRef.current?.querySelector('input[type=file]:disabled')) {
+      toast.warning('素材正在上传，请等待保存完成');
+      return;
+    }
+    if (targetRuntimeId && !targetRuntime) {
+      toast.warning('原实例已不可用，请重新选择执行目标');
+      setTargetRuntimeId('');
+      return;
+    }
+    return true;
+  };
+
+  const handleSubmitTask = async (launched?: RuntimeResponse) => {
+    if (!launched && !validateTask()) return;
     setSubmitting(true);
     try {
       const created = await api.createStudioTask({
         workflow_slug: selectedWorkflow.slug,
         project_id: projectId || null,
-        runtime_id: targetRuntimeId || null,
-        account_id: targetAccountId || accounts[0]?.id || undefined,
+        runtime_id: launched?.id || targetRuntimeId || null,
+        account_id: launched?.account_id || accountId,
+        ...options,
         title: title.trim() || undefined,
-        prompt: prompt.trim(),
-        negative_prompt: negativePrompt.trim(),
-        width,
-        height,
-        steps,
-        cfg,
-        shift,
-        seed: seed.trim() ? parseInt(seed, 10) : undefined,
-        frames: selectedWorkflow.category === 'video' ? frames : undefined,
+        prompt: showPrompt ? prompt.trim() : '',
+        negative_prompt: showNegative ? negativePrompt.trim() : '',
+        width: showSize ? width : undefined,
+        height: showSize ? height : undefined,
+        steps: showSteps ? steps : undefined,
+        cfg: showCfg ? cfg : undefined,
+        shift: !isMapped || mapping.shift ? shift : undefined,
+        seed: showSeed && seed.trim() ? parseInt(seed, 10) : undefined,
+        frames: showFrames ? frames : undefined,
         rife_fps: selectedWorkflow.engine_family === 'minimax_h3' ? rifeFps : undefined,
         crf: selectedWorkflow.engine_family === 'minimax_h3' ? crf : undefined,
         moss_variant: selectedWorkflow.engine_family === 'moss' ? mossVariant : undefined,
@@ -251,19 +327,20 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
         denoise: selectedWorkflow.category === 'inpaint' ? denoise : undefined,
         grow_mask_by: selectedWorkflow.category === 'inpaint' ? growMaskBy : undefined,
         guide_tail_frames: isContinuation ? guideTailFrames : undefined,
-        reference_asset_ids: referenceAssets.map((a) => a.id),
-        mask_asset_id: maskAsset?.id ?? null,
+        reference_asset_ids: trusted ? [] : referenceAssets.map((a) => a.id),
+        mask_asset_id: trusted ? null : maskAsset?.id ?? null,
         loras,
         auto_dispatch: true,
       });
-      toast.success(
+      if (created.status === 'failed') toast.error('执行失败', created.error_message);
+      else toast.success(
         `快照任务已入队 (${created.status})`,
         created.alignment_notes[0] || `工作流 ${created.workflow_name}`
       );
       await loadAll();
       setSubTab(created.status === 'completed' ? 'gallery' : 'tasks');
     } catch (err) {
-      toast.error('提交任务失败', err instanceof Error ? err.message : String(err));
+      toast.error(launched ? '任务创建失败，实例仍可能计费，请前往实例管理检查' : '提交任务失败', err instanceof Error ? err.message : String(err));
     } finally {
       setSubmitting(false);
     }
@@ -277,6 +354,14 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
     }
     setPrompt(asset.prompt || '');
     setNegativePrompt(asset.negative_prompt || '');
+    if (overrideWorkflowSlug && wf) {
+      const role = reuseRole(wf, asset.kind);
+      if (role) setOptions({ ...optionsFor(wf), media: { [role]: asset.id } });
+      else setReferenceAssets([asset]);
+      setSubTab('compose');
+      toast.success(`已载入素材到 ${wf.name}`);
+      return;
+    }
     if (asset.width) setWidth(asset.width);
     if (asset.height) setHeight(asset.height);
     const p = asset.params || {};
@@ -285,13 +370,18 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
     if (typeof p.shift === 'number') setShift(p.shift);
     if (typeof p.seed === 'number') setSeed(String(p.seed));
     if (typeof p.frames === 'number') setFrames(p.frames);
-    if (overrideWorkflowSlug) {
-      setReferenceAssets([asset]);
+    if (wf?.preparation?.size_step) {
+      const next = optionsFor(wf);
+      for (const key of ['start_sec', 'duration_sec', 'multiplier', 'scale_by', 'bpm'] as const) {
+        const n = p[key];
+        if (wf.param_mapping?.[key] && typeof n === 'number') next[key] = n;
+      }
+      if (typeof p.lyrics === 'string' && wf.param_mapping?.lyrics) next.lyrics = p.lyrics;
+      if (typeof p.mask_prompt === 'string' && wf.param_mapping?.mask_prompt) next.mask_prompt = p.mask_prompt;
+      setOptions(next);
     }
     setSubTab('compose');
-    toast.success(
-      overrideWorkflowSlug ? `已载入素材到 ${overrideWorkflowSlug}` : '已将作品完整参数回填至创作台'
-    );
+    toast.success('已回填生成参数，请检查输入素材');
   };
 
   const handleUploadAsset = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -413,13 +503,28 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
 
   const isH3 = selectedWorkflow?.engine_family === 'minimax_h3';
   const isMoss = selectedWorkflow?.engine_family === 'moss';
+  const isLtx = selectedWorkflow?.engine_family === 'ltx25';
+  const trusted = Boolean(selectedWorkflow?.preparation?.size_step);
+  const sizeStep = selectedWorkflow?.preparation?.size_step ?? (isLtx ? 64 : isH3 ? 32 : 16);
   // A workflow that ships its own graph and mapping says exactly which inputs a task may set.
   const mapping = selectedWorkflow?.param_mapping ?? {};
   const isMapped = Object.keys(mapping).length > 0;
+  const showPrompt = !isMapped || Boolean(mapping.prompt);
+  const showNegative = !isMapped || Boolean(mapping.negative_prompt);
+  const showSize = !isMapped || Boolean(mapping.width && mapping.height);
+  const showSeed = !isMapped || Boolean(mapping.seed);
+  const showFrames = isMapped ? Boolean(mapping.frames) : selectedWorkflow?.category === 'video';
+  const isWan = selectedWorkflow?.engine_family === 'wan22';
+  const alignedFrames = isLtx ? alignLtxFramesPreview(frames) : isWan
+    ? 1 + 4 * Math.ceil((Math.min(481, Math.max(5, frames)) - 1) / 4) : alignH3FramesPreview(frames);
+  const fps = Number(selectedWorkflow?.default_params.fps || 24);
   const isContinuation =
     isH3 && (Boolean(mapping.source_video) || selectedWorkflow?.slug === 'minimax-h3-continue');
   const isSeedVR2 = selectedWorkflow?.engine_family === 'seedvr2';
   const alignedH3Frames = alignH3FramesPreview(frames);
+  // Mapped workflows ignore steps / CFG unless their mapping has an input for them.
+  const showSteps = !isMapped || Boolean(mapping.steps);
+  const showCfg = !isMapped || Boolean(mapping.cfg);
 
   return (
     <div className="mx-auto max-w-7xl space-y-5">
@@ -431,12 +536,12 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
             创作工坊与离线图库（Studio）
           </h3>
           <p className="mt-0.5 text-xs text-slate-400">
-            算力、存储与控制面彻底解耦：GPU 关机时也能零算力整理图库、排分镜、写 MOSS 坐标；提交即冻结快照入队。
+            关机后仍可整理素材、剪辑和排分镜。任务入队后，修改面板不会影响已提交的参数。
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex rounded-xl border border-hairline bg-panel p-1 text-xs">
+          <div className="grid grid-cols-2 rounded-xl border border-hairline bg-panel p-1 text-xs sm:flex">
             {[
               { id: 'compose' as const, label: '创作台', icon: Wand2 },
               { id: 'tasks' as const, label: `快照队列 (${tasks.length})`, icon: ListChecks },
@@ -449,7 +554,8 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
                   key={item.id}
                   type="button"
                   onClick={() => setSubTab(item.id)}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition-colors ${
+                  aria-pressed={subTab === item.id}
+                  className={`inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 font-medium transition-colors ${
                     subTab === item.id
                       ? 'bg-cyan-500/15 text-cyan-200'
                       : 'text-slate-400 hover:text-slate-200'
@@ -474,9 +580,11 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
 
       {/* TAB 1: COMPOSE WORKBENCH */}
       {subTab === 'compose' && (
-        <form onSubmit={(e) => void handleSubmitTask(e)} className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+        <form ref={composeRef} onSubmit={(e) => { e.preventDefault(); void handleSubmitTask(); }} className="studio-form">
+          <fieldset disabled={submitting} className="grid min-w-0 grid-cols-1 gap-5 lg:grid-cols-12">
+          <legend className="sr-only">创作任务配置</legend>
           {/* Left: Prompt, Visual Tools & LoRAs */}
-          <div className="space-y-4 lg:col-span-7">
+          <div className="min-w-0 space-y-4 lg:col-span-7">
             {/* Visual creative tools toolbar */}
             <div className="console-card flex flex-wrap items-center justify-between gap-2 p-3.5">
               <span className="text-xs font-medium text-slate-300">专业创作工具：</span>
@@ -511,48 +619,59 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
             {/* Prompts Card */}
             <div className="console-card space-y-3.5 p-5">
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div>
-                  <label className="field-label">选择工作流模板</label>
+                <label className="field-label">创作用途
+                  <select className="console-select mt-1 text-xs" value={purpose} onChange={e => {
+                    const value = e.target.value;
+                    const wf = workflows.find(w => goal(w) === value);
+                    if (wf && goal(selectedWorkflow) !== value) selectWorkflow(wf);
+                    setPurpose(value);
+                  }}>
+                    <option value="">全部用途（{workflows.length}）</option>
+                    {[...new Set(workflows.map(goal))].map(g => <option key={g} value={g}>{g}</option>)}
+                  </select>
+                </label>
+                <div className="row-start-3 sm:col-start-2 sm:row-start-1">
+                  <label className="field-label" htmlFor="studio-project">归档项目文件夹</label>
+                  <select id="studio-project" value={projectId} onChange={(e) => setProjectId(e.target.value)} className="console-select text-xs">
+                    {projects.map(p => <option key={p.id} value={p.id}>{p.name} ({p.asset_count} 作品)</option>)}
+                  </select>
+                </div>
+                <div className="min-w-0 sm:col-span-2">
+                  <label className="field-label" htmlFor="studio-workflow">选择工作流模板</label>
                   <select
-                    value={workflowSlug}
+                    id="studio-workflow" value={workflowSlug}
                     onChange={(e) => {
                       const wf = workflows.find((w) => w.slug === e.target.value);
                       if (wf) selectWorkflow(wf);
                     }}
                     className="console-select text-xs"
                   >
-                    {workflows.map((wf) => (
+                    {visibleWorkflows.map((wf) => (
                       <option key={wf.slug} value={wf.slug}>
                         [{CATEGORY_LABELS[wf.category] || wf.category}] {wf.name}
                       </option>
                     ))}
                   </select>
                 </div>
-                <div>
-                  <label className="field-label">归档项目文件夹</label>
-                  <select
-                    value={projectId}
-                    onChange={(e) => setProjectId(e.target.value)}
-                    className="console-select text-xs"
-                  >
-                    {projects.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name} ({p.asset_count} 作品)
-                      </option>
-                    ))}
-                  </select>
-                </div>
               </div>
-
-              {selectedWorkflow && (
-                <p className="rounded-lg border border-hairline bg-well/70 px-3 py-2 text-[11px] text-slate-400">
-                  {selectedWorkflow.description}
-                </p>
-              )}
+              {selectedWorkflow && <div className="space-y-1.5 break-words border-l-2 border-cyan-500/40 pl-3 text-xs leading-relaxed text-slate-400">
+                <p>{selectedWorkflow.description}</p>
+                {trusted && (
+                  <p className="text-cyan-200">
+                    {[
+                      selectedWorkflow.preparation?.verified_on?.length
+                        ? `所选模板已在 ${selectedWorkflow.preparation.verified_on.join('、')} 实测`
+                        : '',
+                      ...(selectedWorkflow.preparation?.verified_chains ?? []),
+                    ].filter(Boolean).join('；') || '所选模板尚未在 Colab 真机验证'}
+                  </p>
+                )}
+              </div>}
+              {selectedWorkflow && <StudioInputs key={selectedWorkflow.slug} wf={selectedWorkflow} project={projectId} value={options} set={setOptions} width={width} height={height} />}
 
               <div>
-                <label className="field-label">任务标题（可选）</label>
-                <input
+                <label className="field-label" htmlFor="studio-title">任务标题（可选）</label>
+                <input id="studio-title"
                   type="text"
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
@@ -561,29 +680,29 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
                 />
               </div>
 
-              <div>
-                <label className="field-label">正向提示词 / MOSS 排版 JSON *</label>
-                <textarea
+              {showPrompt && <div>
+                <label className="field-label" htmlFor="studio-prompt">{workflowSlug === 'post-sam3' ? '要分割的物体' : workflowSlug === 'void-remove' ? '移除后的场景' : selectedWorkflow?.engine_family === 'ace_step' ? '音乐风格与乐器' : isMoss ? '正向提示词 / MOSS 排版 JSON' : '正向提示词'} *</label>
+                <textarea id="studio-prompt" required={selectedWorkflow?.category !== 'upscale'}
                   rows={4}
                   value={prompt}
                   onChange={(e) => setPrompt(e.target.value)}
-                  placeholder="描述镜头、主体动作、光影与音效；或点击上方「MOSS 坐标排版」生成精确单行 JSON..."
+                  placeholder={isMoss ? "描述画面或使用上方坐标排版工具" : "输入与所选工作流相关的描述"}
                   className="console-input text-xs"
                 />
-              </div>
+              </div>}
 
-              <div>
-                <label className="field-label">负向提示词</label>
-                <textarea
+              {showNegative && <div>
+                <label className="field-label" htmlFor="studio-negative">负向提示词</label>
+                <textarea id="studio-negative"
                   rows={2}
                   value={negativePrompt}
                   onChange={(e) => setNegativePrompt(e.target.value)}
                   className="console-input text-xs"
                 />
-              </div>
+              </div>}
 
               {/* Attached reference / mask indicators */}
-              {(referenceAssets.length > 0 || maskAsset) && (
+              {!trusted && (referenceAssets.length > 0 || maskAsset) && (
                 <div className="flex flex-wrap gap-2 pt-1 text-xs">
                   {referenceAssets.map((asset, index) => (
                     <span
@@ -613,15 +732,17 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
             </div>
 
             {/* Multi-LoRA Slot Manager */}
-            <div className="console-card space-y-3 p-4">
-              <div className="flex items-center justify-between">
+            {(!trusted || loras.length > 0 || selectedWorkflow.required_models?.some(m => m.folder === 'diffusion_models')) &&
+            <details className="console-card space-y-3 p-4">
+              <summary className="cursor-pointer text-xs text-slate-300">LoRA 槽位 ({loras.length})</summary>
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-slate-200">
                   多 LoRA 独立槽位与动态串接 ({loras.length})
                 </span>
                 <div className="flex items-center gap-1.5">
                   <input
                     type="text"
-                    value={newLoraName}
+                    aria-label="LoRA 文件名" value={newLoraName}
                     onChange={(e) => setNewLoraName(e.target.value)}
                     placeholder="添加 LoRA 文件名..."
                     className="console-input w-48 py-1 font-mono text-[11px]"
@@ -706,21 +827,21 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
                   ))}
                 </div>
               )}
-            </div>
+            </details>}
           </div>
 
           {/* Right: Resolution, Engine Constraints & Execution Target */}
-          <div className="space-y-4 lg:col-span-5">
+          <div className="min-w-0 space-y-4 lg:col-span-5">
             <div className="console-card space-y-4 p-5">
               <div className="flex items-center justify-between border-b border-hairline pb-2.5">
                 <span className="text-xs font-semibold text-slate-200">画幅、引擎参数与算力目标</span>
                 <span className="font-mono text-[11px] text-cyan-300">
-                  {width}×{height}
+                  {showSize ? `${width}×${height}` : null}
                 </span>
               </div>
 
               {/* 1K/2K/4K + 7 Aspect Ratios */}
-              <div className="space-y-2">
+              {showSize && <div className="space-y-2">
                 <div className="flex items-center gap-1.5">
                   <span className="text-[11px] text-slate-400">档位：</span>
                   {RESOLUTION_TIERS.map((tier) => (
@@ -746,7 +867,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
                       onClick={() => {
                         const base =
                           RESOLUTION_TIERS.find((t) => t.id === resTier)?.base ?? 1024;
-                        const [w, h] = computeDims(base, ar.rw, ar.rh, isH3 ? 32 : 16);
+                        const [w, h] = computeDims(base, ar.rw, ar.rh, sizeStep);
                         setWidth(w);
                         setHeight(h);
                       }}
@@ -756,32 +877,35 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
                     </button>
                   ))}
                 </div>
-              </div>
+              </div>}
 
               <div className="grid grid-cols-2 gap-3">
+                {showSize && <>
                 <div>
-                  <label className="field-label">宽度 (Width)</label>
-                  <input
+                  <label className="field-label" htmlFor="studio-width">宽度 (Width)</label>
+                  <input id="studio-width"
                     type="number"
-                    step={isH3 ? 32 : 16}
+                    step={sizeStep} min={64} max={8192}
                     value={width}
                     onChange={(e) => setWidth(parseInt(e.target.value, 10) || 1024)}
                     className="console-input font-mono text-xs"
                   />
                 </div>
                 <div>
-                  <label className="field-label">高度 (Height)</label>
-                  <input
+                  <label className="field-label" htmlFor="studio-height">高度 (Height)</label>
+                  <input id="studio-height"
                     type="number"
-                    step={isH3 ? 32 : 16}
+                    step={sizeStep} min={64} max={8192}
                     value={height}
                     onChange={(e) => setHeight(parseInt(e.target.value, 10) || 768)}
                     className="console-input font-mono text-xs"
                   />
                 </div>
+                </>}
+                {showSteps && (
                 <div>
-                  <label className="field-label">Steps</label>
-                  <input
+                  <label className="field-label" htmlFor="studio-steps">Steps</label>
+                  <input id="studio-steps"
                     type="number"
                     min={1}
                     max={200}
@@ -790,17 +914,28 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
                     className="console-input font-mono text-xs"
                   />
                 </div>
+                )}
+                {showCfg && (
                 <div>
-                  <label className="field-label">CFG Scale</label>
-                  <input
+                  <label className="field-label" htmlFor="studio-cfg">CFG Scale</label>
+                  <input id="studio-cfg"
                     type="number"
-                    step={0.1}
+                    min={0} max={30} step={0.1}
                     value={cfg}
-                    onChange={(e) => setCfg(parseFloat(e.target.value) || 5.0)}
+                    onChange={(e) => setCfg(Number(e.target.value))}
                     className="console-input font-mono text-xs"
                   />
                 </div>
+                )}
               </div>
+
+              {!isH3 && showFrames && <div className="flex flex-wrap items-end justify-between gap-2 rounded-lg bg-well p-3 text-xs text-slate-300">
+                <label>帧数 {isLtx ? '(8k+1)' : isWan ? '(4k+1)' : selectedWorkflow.engine_family.includes('h3') ? '(5+17k)' : ''}
+                  <input type="number" min={1} max={isLtx || isWan ? 481 : 3600} value={frames}
+                    onChange={e => setFrames(+e.target.value)} className="console-input mt-1 block w-32 text-xs" />
+                </label>
+                {(isWan || isLtx || selectedWorkflow.engine_family.includes('h3')) && <p className="text-cyan-200">对齐后 {alignedFrames} 帧 ≈ {(alignedFrames / fps).toFixed(2)} 秒 @ {fps} fps</p>}
+              </div>}
 
               {/* Engine-specific panels */}
               {isH3 && (
@@ -813,8 +948,8 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
                   </div>
                   <div className="grid grid-cols-3 gap-2">
                     <div>
-                      <label className="field-label">帧数 (5+17k)</label>
-                      <input
+                      <label className="field-label" htmlFor="studio-h3-length">帧数 (5+17k)</label>
+                      <input id="studio-h3-length"
                         type="number"
                         value={frames}
                         onChange={(e) => setFrames(parseInt(e.target.value, 10) || 124)}
@@ -822,8 +957,8 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
                       />
                     </div>
                     <div>
-                      <label className="field-label">RIFE 补帧</label>
-                      <select
+                      <label className="field-label" htmlFor="studio-rife">RIFE 补帧</label>
+                      <select id="studio-rife"
                         value={rifeFps}
                         onChange={(e) => setRifeFps(parseInt(e.target.value, 10))}
                         className="console-select py-1 text-xs"
@@ -834,8 +969,8 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
                       </select>
                     </div>
                     <div>
-                      <label className="field-label">CRF 画质</label>
-                      <input
+                      <label className="field-label" htmlFor="studio-crf">CRF 画质</label>
+                      <input id="studio-crf"
                         type="number"
                         min={0}
                         max={30}
@@ -848,8 +983,8 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
                   {isContinuation && (
                     <div className="grid grid-cols-3 gap-2">
                       <div>
-                        <label className="field-label">续写重叠帧 (5+17k)</label>
-                        <select
+                        <label className="field-label" htmlFor="studio-tail">续写重叠帧 (5+17k)</label>
+                        <select id="studio-tail"
                           value={guideTailFrames}
                           onChange={(e) => setGuideTailFrames(parseInt(e.target.value, 10))}
                           className="console-select py-1 text-xs"
@@ -879,8 +1014,8 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
               {isMapped && !isMoss && mapping.shift && (
                 <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                   <div>
-                    <label className="field-label">Shift</label>
-                    <input
+                    <label className="field-label" htmlFor="studio-shift">Shift</label>
+                    <input id="studio-shift"
                       type="number"
                       step={0.1}
                       value={shift}
@@ -928,8 +1063,8 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
                   </div>
                   <div className="grid grid-cols-2 gap-2">
                     <div>
-                      <label className="field-label">Shift</label>
-                      <input
+                      <label className="field-label" htmlFor="studio-moss-shift">Shift</label>
+                      <input id="studio-moss-shift"
                         type="number"
                         step={0.1}
                         value={shift}
@@ -938,8 +1073,8 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
                       />
                     </div>
                     <div>
-                      <label className="field-label">Seed（留空随机）</label>
-                      <input
+                      <label className="field-label" htmlFor="studio-moss-seed">Seed（留空随机）</label>
+                      <input id="studio-moss-seed"
                         type="number"
                         value={seed}
                         onChange={(e) => setSeed(e.target.value)}
@@ -982,10 +1117,10 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
                 </div>
               )}
 
-              {!isMoss && (
+              {!isMoss && showSeed && (
                 <div>
-                  <label className="field-label">Seed（留空自动随机）</label>
-                  <input
+                  <label className="field-label" htmlFor="studio-seed">Seed（留空自动随机）</label>
+                  <input id="studio-seed"
                     type="number"
                     value={seed}
                     onChange={(e) => setSeed(e.target.value)}
@@ -998,28 +1133,33 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
               {/* Target Runtime / Account */}
               <div className="grid grid-cols-1 gap-3 border-t border-hairline pt-3 sm:grid-cols-2">
                 <div>
-                  <label className="field-label">执行 ComfyUI 实例</label>
-                  <select
+                  <label className="field-label" htmlFor="studio-target">执行 ComfyUI 实例</label>
+                  <select id="studio-target"
                     value={targetRuntimeId}
-                    onChange={(e) => setTargetRuntimeId(e.target.value)}
+                    onChange={(e) => {
+                      setTargetRuntimeId(e.target.value);
+                      const rt = activeRuntimes.find(r => r.id === e.target.value);
+                      if (rt) setTargetAccountId(rt.account_id);
+                    }}
                     className="console-select text-xs"
                   >
-                    <option value="">自动选择运行中 ComfyUI / 离线排队</option>
-                    {runningComfyRuntimes.map((r) => (
+                    <option value="">账户内自动匹配 / 离线排队</option>
+                    {targetRuntimeId && !targetRuntime && <option value={targetRuntimeId}>实例已结束或正在刷新</option>}
+                    {activeRuntimes.map((r) => (
                       <option key={r.id} value={r.id}>
-                        {r.session_name} ({r.gpu_type})
+                        {r.session_name} ({r.gpu_type} · {r.status})
                       </option>
                     ))}
                   </select>
                 </div>
                 <div>
-                  <label className="field-label">归属 Colab 账户</label>
-                  <select
-                    value={targetAccountId}
-                    onChange={(e) => setTargetAccountId(e.target.value)}
+                  <label className="field-label" htmlFor="studio-account">归属 Colab 账户</label>
+                  <select id="studio-account"
+                    value={accountId ?? ''}
+                    onChange={(e) => { setTargetAccountId(e.target.value); setTargetRuntimeId(''); }}
                     className="console-select text-xs"
                   >
-                    <option value="">自动匹配实例账户</option>
+                    {!accounts.length && <option value="">未添加账户</option>}
                     {accounts.map((a) => (
                       <option key={a.id} value={a.id}>
                         {a.name} ({a.tier})
@@ -1029,9 +1169,19 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
                 </div>
               </div>
 
+              {selectedWorkflow && <StudioExecution key={`${workflowSlug}-${accountId}`} savedSecrets={savedSecrets}
+                workflows={[selectedWorkflow, ...workflows.filter(w => options.postprocess?.includes(w.slug))]}
+                account={accounts.find(a => a.id === accountId)} runtime={availableRuntime} mock={mock}
+                stationAvailable={notebooks.some(n => n.id === STATION)} auto={!!options.auto_precision}
+                setAuto={auto_precision => setOptions(prev => ({ ...prev, auto_precision }))}
+                validate={validateTask} onStarting={setSubmitting}
+                onStart={(rt, submit) => {
+                  setTargetAccountId(rt.account_id); setTargetRuntimeId(rt.id); void onRefresh();
+                  if (submit) void handleSubmitTask(rt);
+                }} />}
               <button
                 type="submit"
-                disabled={submitting}
+                disabled={submitting || !selectedWorkflow}
                 className="btn-primary w-full justify-center py-2.5 text-sm"
               >
                 {submitting ? (
@@ -1043,6 +1193,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
               </button>
             </div>
           </div>
+          </fieldset>
         </form>
       )}
 
@@ -1074,13 +1225,17 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
                       )}
                     </div>
                     <div className="flex items-center gap-2">
-                      {task.status === 'queued' && (
+                      {(task.status === 'failed' || (task.status === 'queued' && (!task.runtime_id || !task.dispatch_when_ready))) && (
                         <button
                           type="button"
                           onClick={async () => {
-                            await api.dispatchStudioTask(task.id);
-                            toast.success('已触发派发任务');
-                            await loadAll();
+                            if (task.status === 'failed' && !window.confirm('重新派发可能重复执行并消耗积分。请确认原任务已停止。')) return;
+                            try {
+                              const result = await api.dispatchStudioTask(task.id);
+                              if (result.status === 'failed') toast.error('派发失败', result.error_message);
+                              else toast.success('已触发派发任务');
+                              await loadAll();
+                            } catch (e) { toast.error('无法派发', e instanceof Error ? e.message : String(e)); }
                           }}
                           className="btn-cyan px-2.5 py-1 text-xs"
                         >
@@ -1091,6 +1246,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
                         <button
                           type="button"
                           onClick={async () => {
+                            if (task.status === 'running' && !window.confirm('仅取消 Studio 跟踪和归档，不会中断 ComfyUI 正在执行的任务。确定取消？')) return;
                             await api.cancelStudioTask(task.id);
                             toast.info('已取消任务');
                             await loadAll();
@@ -1103,16 +1259,26 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
                       <button
                         type="button"
                         onClick={async () => {
+                          if (!window.confirm('删除这条任务记录？')) return;
                           await api.deleteStudioTask(task.id);
                           await loadAll();
                         }}
-                        className="btn-ghost px-2 py-1 text-rose-400"
+                        disabled={task.status === 'running'} aria-label="删除任务记录" className="btn-ghost px-2 py-1 text-rose-400"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
                     </div>
                   </div>
                   <p className="line-clamp-2 text-[11px] text-slate-400">{task.prompt}</p>
+                  {task.status === 'queued' && <p className="text-cyan-200">{task.runtime_id && task.dispatch_when_ready ?
+                    (runtimes.find(r => r.id === task.runtime_id)?.status === 'waiting_drive_auth' ? '请在实例管理完成 Drive 授权' : '等待绑定实例就绪或前序任务完成，可关闭页面') : '等待手动派发至已启动的实例'}</p>}
+                  {typeof task.stage_timings.total_ms === 'number' && <p className="text-slate-300">
+                    {task.stage_timings.mode === 'mock' ? '模拟执行' : String(task.stage_timings.gpu ?? '')} · 任务 {(task.stage_timings.total_ms / 1000).toFixed(1)} 秒
+                    {typeof task.stage_timings.startup_ms === 'number' && ` · 启动 ${(task.stage_timings.startup_ms / 1000).toFixed(1)} 秒`}
+                    {typeof task.stage_timings.sampled_device_peak_mb === 'number' && ` · 整卡采样峰值 ${(task.stage_timings.sampled_device_peak_mb / 1024).toFixed(1)} GiB`}
+                    {typeof task.stage_timings.station_model_bytes === 'number' && ` · 实例模型 ${(task.stage_timings.station_model_bytes / 2 ** 30).toFixed(1)} GiB`}
+                    {task.stage_timings.mode !== 'mock' && typeof task.stage_timings.estimated_cu === 'number' && ` · 任务估算 ${task.stage_timings.estimated_cu} CU（非账单）`}
+                  </p>}
                   {task.alignment_notes.length > 0 && (
                     <div className="flex flex-wrap gap-1.5">
                       {task.alignment_notes.map((n, i) => (
@@ -1184,7 +1350,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
                 <input
                   ref={uploadAssetRef}
                   type="file"
-                  accept="image/*,video/*"
+                  accept="image/*,video/*,audio/*"
                   onChange={(e) => void handleUploadAsset(e)}
                   className="hidden"
                 />
@@ -1193,7 +1359,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
                   onClick={() => uploadAssetRef.current?.click()}
                   className="btn-secondary px-2.5 py-1 text-xs"
                 >
-                  <Upload className="h-3.5 w-3.5" /> 上传参考图/视频
+                  <Upload className="h-3.5 w-3.5" /> 上传图片、视频或音频
                 </button>
               </div>
             </div>
@@ -1204,20 +1370,22 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
                   <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-500" />
                   <input
                     type="text"
-                    value={gallerySearch}
+                    aria-label="搜索图库" value={gallerySearch}
                     onChange={(e) => setGallerySearch(e.target.value)}
                     placeholder="搜索提示词 / 文件名 / 标签..."
                     className="console-input w-56 py-1 pl-8 text-xs"
                   />
                 </div>
                 <select
-                  value={galleryKindFilter}
+                  aria-label="图库素材类型" value={galleryKindFilter}
                   onChange={(e) => setGalleryKindFilter(e.target.value)}
                   className="console-select w-28 py-1 text-xs"
                 >
                   <option value="">全部类型</option>
                   <option value="video">视频</option>
                   <option value="image">图片</option>
+                  <option value="audio">音频</option>
+                  <option value="model">3D 模型</option>
                   <option value="mask">蒙版</option>
                 </select>
                 <button
@@ -1238,7 +1406,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
                 <div className="flex flex-wrap items-center gap-2 text-xs">
                   <span className="font-mono text-cyan-300">已选 {selectedAssetIds.length} 项</span>
                   <select
-                    value={bulkMoveTarget}
+                    aria-label="目标项目" value={bulkMoveTarget}
                     onChange={(e) => setBulkMoveTarget(e.target.value)}
                     className="console-select w-32 py-1 text-xs"
                   >
@@ -1249,6 +1417,8 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
                       </option>
                     ))}
                   </select>
+                  {selectedVideos.length === selectedAssetIds.length && selectedVideos.length <= 12 &&
+                    <button type="button" className="btn-cyan text-xs" onClick={() => setEditAssets(selectedVideos)}>本地剪辑 / 合并</button>}
                   <button type="button" onClick={() => void handleBulkMove()} className="btn-secondary px-2.5 py-1 text-xs">
                     批量移动
                   </button>
@@ -1276,13 +1446,15 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
           {/* Gallery Cards */}
           {assets.length === 0 ? (
             <div className="console-card py-14 text-center text-xs text-slate-500">
-              当前筛选下暂无图库作品。可在「创作台」提交任务，或点击「上传参考图/视频」导入素材。
+              当前筛选下暂无图库作品。可在「创作台」提交任务，或点击「上传图片、视频或音频」导入素材。
             </div>
           ) : (
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
               {assets.map((asset) => {
                 const isSelected = selectedAssetIds.includes(asset.id);
                 const mediaSrc = buildGalleryMediaUrl(asset.id);
+                const isImage = ['image', 'gif'].includes(asset.kind);
+                const reuse = workflows.filter(w => reuseRole(w, asset.kind));
                 return (
                   <div
                     key={asset.id}
@@ -1291,14 +1463,22 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
                     }`}
                   >
                     <div className="relative aspect-[16/10] bg-slate-950">
-                      {asset.mime_type.startsWith('video/') ? (
-                        <video
+                      {['model', 'file'].includes(asset.kind) ? (
+                        <a className="flex h-full items-center justify-center px-4 text-sm text-cyan-200 underline" href={mediaSrc} download={asset.filename}>
+                          下载 {asset.kind === 'model' ? '3D 模型（GLB）' : asset.filename}
+                        </a>
+                      ) : asset.kind === 'audio' ? (
+                        <div className="flex h-full items-center px-4">
+                          <audio className="w-full" aria-label={asset.filename} controls src={mediaSrc} {...{ loading: 'lazy' }} preload="none" />
+                        </div>
+                      ) : asset.mime_type.startsWith('video/') ? (
+                        <video aria-label={asset.filename} width={asset.width || 640} height={asset.height || 360} {...{ loading: 'lazy' }} preload="metadata"
                           src={mediaSrc}
                           controls
                           className="h-full w-full object-cover"
                         />
                       ) : (
-                        <img
+                        <img loading="lazy"
                           src={mediaSrc}
                           alt={asset.filename}
                           className="h-full w-full object-cover"
@@ -1308,7 +1488,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
                       <div className="absolute left-2.5 top-2.5 flex items-center gap-1.5">
                         <input
                           type="checkbox"
-                          checked={isSelected}
+                          aria-label={`选择 ${asset.filename}`} checked={isSelected}
                           onChange={(e) =>
                             setSelectedAssetIds((prev) =>
                               e.target.checked
@@ -1353,16 +1533,22 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
                         {asset.prompt || asset.filename}
                       </p>
 
+                      {reuse.length > 0 && <label className="block text-slate-400">以此素材创作
+                        <select className="console-select mt-1 text-xs" value="" onChange={e => handleReuseFromAsset(asset, e.target.value)}>
+                          <option value="" disabled>选择下一步工作流</option>
+                          {reuse.map(w => <option key={w.slug} value={w.slug}>{w.name}</option>)}
+                        </select>
+                      </label>}
                       {/* One-click creative chain buttons */}
                       <div className="flex flex-wrap gap-1.5 border-t border-hairline/70 pt-2.5">
-                        <button
+                        {workflows.some(w => w.slug === asset.workflow_slug) && <button
                           type="button"
                           onClick={() => handleReuseFromAsset(asset)}
                           className="btn-secondary px-2 py-1 text-[11px]"
                         >
                           <RotateCcw className="h-3 w-3 text-cyan-400" /> 复用参数
-                        </button>
-                        <button
+                        </button>}
+                        {isImage && <button
                           type="button"
                           onClick={() => {
                             setReferenceAssets([asset]);
@@ -1371,8 +1557,8 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
                           className="btn-secondary px-2 py-1 text-[11px]"
                         >
                           <Brush className="h-3 w-3 text-rose-400" /> 蒙版修复
-                        </button>
-                        <button
+                        </button>}
+                        {(isImage || asset.kind === 'video') && !trusted && <button
                           type="button"
                           title="按点击顺序加入创作台的参考素材：H3 参考图 / 关键帧最多 9 张，续写选上一段视频"
                           disabled={referenceAssets.some((a) => a.id === asset.id)}
@@ -1383,14 +1569,15 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
                           className="btn-secondary px-2 py-1 text-[11px] disabled:opacity-50"
                         >
                           <Plus className="h-3 w-3 text-cyan-400" /> 加入参考
-                        </button>
-                        <button
+                        </button>}
+                        {isImage && <button
                           type="button"
                           onClick={() => handleReuseFromAsset(asset, 'seedvr2-upscale')}
                           className="btn-secondary px-2 py-1 text-[11px]"
                         >
                           <Sparkles className="h-3 w-3 text-emerald-400" /> SeedVR2 精修
-                        </button>
+                        </button>}
+                        {asset.kind === 'video' && <button type="button" className="btn-secondary px-2 py-1 text-[11px]" onClick={() => setEditAssets([asset])}>剪辑 / 变速</button>}
                         {asset.kind === 'video' && (
                           <button
                             type="button"
@@ -1530,13 +1717,20 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
       )}
 
       {/* Modals */}
+      {editAssets.length > 0 && <StudioClipEditor assets={editAssets} project={galleryProjectFilter || projectId}
+        onClose={() => setEditAssets([])} onSave={asset => {
+          setEditAssets([]); setSelectedAssetIds([]);
+          toast.success(`已导出 ${asset.filename}`);
+          void loadAll();
+        }} />}
       <PromptParserModal
         open={parserOpen}
         onClose={() => setParserOpen(false)}
         workflowSlug={workflowSlug}
         projectId={projectId || null}
         runtimeId={targetRuntimeId || null}
-        accountId={targetAccountId || accounts[0]?.id || ''}
+        options={options}
+        accountId={accountId || ''}
         onBatchSubmitted={async () => {
           await loadAll();
           setSubTab('tasks');
@@ -1559,7 +1753,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
             );
           }
           const mossWf = workflows.find((w) => w.slug === 'moss-image-sft');
-          if (mossWf) setWorkflowSlug(mossWf.slug);
+          if (mossWf) selectWorkflow(mossWf);
         }}
       />
 
@@ -1572,6 +1766,9 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
           setMaskAsset(savedMask);
           setGrowMaskBy(gm);
           setDenoise(dn);
+          setOptions({});
+          setPurpose('');
+          setLoras([]);
           setWorkflowSlug('sdxl-inpaint');
           setSubTab('compose');
           void loadAll();
@@ -1701,6 +1898,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({ accounts, runtimes }) =>
               >
                 <option value="generic">generic</option>
                 <option value="minimax_h3">minimax_h3 (32倍数 + 5+17k)</option>
+                <option value="ltx25">ltx25 (64倍数 + 8k+1)</option>
                 <option value="moss">moss (Base/SFT + 16px)</option>
                 <option value="seedvr2">seedvr2 (4k+1 批帧)</option>
                 <option value="wan22">wan22</option>

@@ -1,0 +1,233 @@
+{
+  "id": "flux2-klein-4b-edit",
+  "name": "FLUX.2 Klein 4B · 单图编辑",
+  "source": "colab-web",
+  "engine_family": "flux2",
+  "category": "image",
+  "workflow": {
+    "1": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "flux-2-klein-4b-fp8.safetensors",
+        "weight_dtype": "default"
+      }
+    },
+    "2": {
+      "class_type": "CLIPLoader",
+      "inputs": {
+        "clip_name": "qwen_3_4b.safetensors",
+        "type": "flux2",
+        "device": "default"
+      }
+    },
+    "3": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "flux2-vae.safetensors"
+      }
+    },
+    "4": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "clip": [
+          "2",
+          0
+        ],
+        "text": ""
+      }
+    },
+    "5": {
+      "class_type": "ConditioningZeroOut",
+      "inputs": {
+        "conditioning": [
+          "4",
+          0
+        ]
+      }
+    },
+    "10": {
+      "class_type": "LoadImage",
+      "inputs": {
+        "image": ""
+      }
+    },
+    "11": {
+      "class_type": "FluxKontextImageScale",
+      "inputs": {
+        "image": [
+          "10",
+          0
+        ]
+      }
+    },
+    "12": {
+      "class_type": "VAEEncode",
+      "inputs": {
+        "pixels": [
+          "11",
+          0
+        ],
+        "vae": [
+          "3",
+          0
+        ]
+      }
+    },
+    "13": {
+      "class_type": "ReferenceLatent",
+      "inputs": {
+        "conditioning": [
+          "4",
+          0
+        ],
+        "latent": [
+          "12",
+          0
+        ]
+      }
+    },
+    "14": {
+      "class_type": "ReferenceLatent",
+      "inputs": {
+        "conditioning": [
+          "5",
+          0
+        ],
+        "latent": [
+          "12",
+          0
+        ]
+      }
+    },
+    "23": {
+      "class_type": "GetImageSize",
+      "inputs": {
+        "image": [
+          "11",
+          0
+        ]
+      }
+    },
+    "20": {
+      "class_type": "EmptyFlux2LatentImage",
+      "inputs": {
+        "width": [
+          "23",
+          0
+        ],
+        "height": [
+          "23",
+          1
+        ],
+        "batch_size": 1
+      }
+    },
+    "21": {
+      "class_type": "Flux2Scheduler",
+      "inputs": {
+        "width": [
+          "23",
+          0
+        ],
+        "height": [
+          "23",
+          1
+        ],
+        "steps": 4
+      }
+    },
+    "24": {
+      "class_type": "RandomNoise",
+      "inputs": {
+        "noise_seed": 1
+      }
+    },
+    "25": {
+      "class_type": "CFGGuider",
+      "inputs": {
+        "model": [
+          "1",
+          0
+        ],
+        "positive": [
+          "13",
+          0
+        ],
+        "negative": [
+          "14",
+          0
+        ],
+        "cfg": 1.0
+      }
+    },
+    "26": {
+      "class_type": "KSamplerSelect",
+      "inputs": {
+        "sampler_name": "euler"
+      }
+    },
+    "27": {
+      "class_type": "SamplerCustomAdvanced",
+      "inputs": {
+        "noise": [
+          "24",
+          0
+        ],
+        "guider": [
+          "25",
+          0
+        ],
+        "sampler": [
+          "26",
+          0
+        ],
+        "sigmas": [
+          "21",
+          0
+        ],
+        "latent_image": [
+          "20",
+          0
+        ]
+      }
+    },
+    "90": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": [
+          "27",
+          0
+        ],
+        "vae": [
+          "3",
+          0
+        ]
+      }
+    },
+    "99": {
+      "class_type": "SaveImage",
+      "inputs": {
+        "images": [
+          "90",
+          0
+        ],
+        "filename_prefix": "Studio"
+      }
+    }
+  },
+  "mapping": {
+    "prompt": "4.text",
+    "image": "10.image",
+    "seed": "24.noise_seed",
+    "steps": "21.steps",
+    "cfg": "25.cfg",
+    "sampler": "26.sampler_name"
+  },
+  "defaults": {},
+  "downloads": {
+    "diffusion_models/flux-2-klein-4b-fp8.safetensors": "https://huggingface.co/black-forest-labs/FLUX.2-klein-4b-fp8/resolve/main/flux-2-klein-4b-fp8.safetensors",
+    "text_encoders/qwen_3_4b.safetensors": "https://huggingface.co/Comfy-Org/z_image_turbo/resolve/main/split_files/text_encoders/qwen_3_4b.safetensors",
+    "vae/flux2-vae.safetensors": "https://huggingface.co/Comfy-Org/flux2-dev/resolve/main/split_files/vae/flux2-vae.safetensors"
+  },
+  "import_notes": "4 步蒸馏；编辑时画布跟随第一张参考图，双图可在提示中指明 image 1 / image 2。"
+}

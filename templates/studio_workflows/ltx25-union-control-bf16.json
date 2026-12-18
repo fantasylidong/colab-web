@@ -1,0 +1,67 @@
+{
+  "id": "ltx25-union-control-bf16",
+  "name": "LTX-2.5 [BF16] Union 边缘控制",
+  "source": "colab-web",
+  "engine_family": "ltx25",
+  "category": "video",
+  "tags": [
+    "LTX-2.5",
+    "Union 边缘控制",
+    "BF16",
+    "IC-LoRA"
+  ],
+  "import_notes": "从视频中提取 Canny 边缘，单阶段 8 步重新生成画面和声音。沿用原片帧率，截取片段向下对齐至 8k+1 帧。需要 ComfyUI-LTXVideo 插件。使用 Lightricks 2.5 示例指定的 2.3 IC-LoRA。",
+  "mapping": {
+    "prompt": "6.text",
+    "negative_prompt": "7.text",
+    "seed": "21.noise_seed",
+    "sampler": "23.sampler_name",
+    "width": "10.value",
+    "height": "11.value",
+    "source_video": "60.file",
+    "start_sec": [
+      "61.start_time"
+    ],
+    "duration_sec": [
+      "61.duration"
+    ]
+  },
+  "downloads": {
+    "loras/ltx-2.3-22b-ic-lora-union-control-ref0.5.safetensors": "https://huggingface.co/Lightricks/LTX-2.3-22b-IC-LoRA-Union-Control/resolve/main/ltx-2.3-22b-ic-lora-union-control-ref0.5.safetensors"
+  },
+  "workflow": {
+    "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "ltx-2.5-22b-distilled-transformer-bf16.safetensors", "weight_dtype": "default"}},
+    "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": "gemma4-12b-with-proj-ltx-2.5-bf16.safetensors", "type": "ltxv", "device": "default"}},
+    "3": {"class_type": "VAELoader", "inputs": {"vae_name": "ltx-2.5-video-vae-bf16.safetensors"}},
+    "4": {"class_type": "VAELoader", "inputs": {"vae_name": "ltx-2.5-audio-vae-bf16.safetensors"}},
+    "6": {"class_type": "CLIPTextEncode", "inputs": {"text": "", "clip": ["2", 0]}},
+    "7": {"class_type": "CLIPTextEncode", "inputs": {"text": "pc game, console game, video game, cartoon, childish, ugly", "clip": ["2", 0]}},
+    "8": {"class_type": "LTXVConditioning", "inputs": {"positive": ["6", 0], "negative": ["7", 0], "frame_rate": ["62", 2]}},
+    "10": {"class_type": "PrimitiveInt", "inputs": {"value": 960}},
+    "11": {"class_type": "PrimitiveInt", "inputs": {"value": 512}},
+    "14": {"class_type": "EmptyLTXVLatentVideo", "inputs": {"width": ["10", 0], "height": ["11", 0], "length": ["65", 1], "batch_size": 1}},
+    "15": {"class_type": "LTXVEmptyLatentAudio", "inputs": {"frames_number": ["65", 1], "frame_rate": ["62", 2], "batch_size": 1, "audio_vae": ["4", 0]}},
+    "17": {"class_type": "ImageScale", "inputs": {"image": ["64", 0], "upscale_method": "lanczos", "crop": "center", "width": ["10", 0], "height": ["11", 0]}},
+    "20": {"class_type": "LTXVConcatAVLatent", "inputs": {"video_latent": ["47", 2], "audio_latent": ["15", 0]}},
+    "21": {"class_type": "RandomNoise", "inputs": {"noise_seed": 20261212}},
+    "22": {"class_type": "LTXVDualCFGGuider", "inputs": {"model": ["46", 0], "positive": ["47", 0], "negative": ["47", 1], "video_cfg": 1.0, "audio_cfg": 1.0}},
+    "23": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler_ancestral"}},
+    "24": {"class_type": "ManualSigmas", "inputs": {"sigmas": "1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0"}},
+    "25": {"class_type": "SamplerCustomAdvanced", "inputs": {"noise": ["21", 0], "guider": ["22", 0], "sampler": ["23", 0], "sigmas": ["24", 0], "latent_image": ["20", 0]}},
+    "26": {"class_type": "LTXVSeparateAVLatent", "inputs": {"av_latent": ["25", 0]}},
+    "37": {"class_type": "VAEDecodeTiled", "inputs": {"samples": ["49", 2], "vae": ["3", 0], "tile_size": 512, "overlap": 64, "temporal_size": 64, "temporal_overlap": 16}},
+    "38": {"class_type": "LTXVAudioVAEDecode", "inputs": {"samples": ["26", 1], "audio_vae": ["4", 0]}},
+    "39": {"class_type": "CreateVideo", "inputs": {"images": ["37", 0], "audio": ["38", 0], "fps": ["62", 2], "bit_depth": 8}},
+    "40": {"class_type": "SaveVideo", "inputs": {"video": ["39", 0], "filename_prefix": "video/Studio_LTX25_union-control", "format": "mp4", "format.codec": "h264"}},
+    "45": {"class_type": "Canny", "inputs": {"image": ["17", 0], "low_threshold": 0.36, "high_threshold": 0.78}},
+    "46": {"class_type": "LTXICLoRALoaderModelOnly", "inputs": {"model": ["1", 0], "lora_name": "ltx-2.3-22b-ic-lora-union-control-ref0.5.safetensors", "strength_model": 1.0}},
+    "47": {"class_type": "LTXAddVideoICLoRAGuide", "inputs": {"positive": ["8", 0], "negative": ["8", 1], "latent": ["14", 0], "image": ["45", 0], "vae": ["3", 0], "frame_idx": 0, "strength": 1.0, "latent_downscale_factor": ["46", 1], "crop": "disabled", "use_tiled_encode": false, "tile_size": 256, "tile_overlap": 64}},
+    "49": {"class_type": "LTXVCropGuides", "inputs": {"positive": ["47", 0], "negative": ["47", 1], "latent": ["26", 0]}},
+    "60": {"class_type": "LoadVideo", "inputs": {"file": "source_video.mp4"}},
+    "61": {"class_type": "Video Slice", "inputs": {"video": ["60", 0], "start_time": 0.0, "duration": 5.05, "strict_duration": false}},
+    "62": {"class_type": "GetVideoComponents", "inputs": {"video": ["61", 0]}},
+    "63": {"class_type": "GetImageSize", "inputs": {"image": ["62", 0]}},
+    "64": {"class_type": "ImageFromBatch", "inputs": {"image": ["62", 0], "batch_index": 0, "length": ["65", 1]}},
+    "65": {"class_type": "ComfyMathExpression", "inputs": {"expression": "1 + 8 * floor((a - 1) / 8)", "values.a": ["63", 2]}}
+  }
+}

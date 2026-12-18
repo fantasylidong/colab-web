@@ -1,0 +1,230 @@
+{
+  "id": "qwen-image-layered",
+  "name": "Qwen Image · 拆分透明图层",
+  "source": "colab-web",
+  "engine_family": "qwen_image",
+  "category": "image",
+  "workflow": {
+    "1": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "qwen_image_layered_bf16.safetensors",
+        "weight_dtype": "default"
+      }
+    },
+    "2": {
+      "class_type": "CLIPLoader",
+      "inputs": {
+        "clip_name": "qwen_2.5_vl_7b_fp8_scaled.safetensors",
+        "type": "qwen_image",
+        "device": "default"
+      }
+    },
+    "3": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "qwen_image_layered_vae.safetensors"
+      }
+    },
+    "8": {
+      "class_type": "ModelSamplingAuraFlow",
+      "inputs": {
+        "shift": 1,
+        "model": [
+          "1",
+          0
+        ]
+      }
+    },
+    "6": {
+      "class_type": "LoadImage",
+      "inputs": {
+        "image": ""
+      }
+    },
+    "7": {
+      "class_type": "ImageScaleToMaxDimension",
+      "inputs": {
+        "image": [
+          "6",
+          0
+        ],
+        "upscale_method": "lanczos",
+        "largest_size": 640
+      }
+    },
+    "9": {
+      "class_type": "VAEEncode",
+      "inputs": {
+        "pixels": [
+          "7",
+          0
+        ],
+        "vae": [
+          "3",
+          0
+        ]
+      }
+    },
+    "4": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "clip": [
+          "2",
+          0
+        ],
+        "text": ""
+      }
+    },
+    "5": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "clip": [
+          "2",
+          0
+        ],
+        "text": ""
+      }
+    },
+    "10": {
+      "class_type": "GetImageSize",
+      "inputs": {
+        "image": [
+          "7",
+          0
+        ]
+      }
+    },
+    "11": {
+      "class_type": "EmptyQwenImageLayeredLatentImage",
+      "inputs": {
+        "width": [
+          "10",
+          0
+        ],
+        "height": [
+          "10",
+          1
+        ],
+        "layers": 3,
+        "batch_size": 1
+      }
+    },
+    "12": {
+      "class_type": "ReferenceLatent",
+      "inputs": {
+        "conditioning": [
+          "4",
+          0
+        ],
+        "latent": [
+          "9",
+          0
+        ]
+      }
+    },
+    "13": {
+      "class_type": "ReferenceLatent",
+      "inputs": {
+        "conditioning": [
+          "5",
+          0
+        ],
+        "latent": [
+          "9",
+          0
+        ]
+      }
+    },
+    "20": {
+      "class_type": "KSampler",
+      "inputs": {
+        "model": [
+          "8",
+          0
+        ],
+        "latent_image": [
+          "11",
+          0
+        ],
+        "positive": [
+          "12",
+          0
+        ],
+        "negative": [
+          "13",
+          0
+        ],
+        "seed": 1,
+        "steps": 20,
+        "cfg": 2.5,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": 1.0
+      }
+    },
+    "21": {
+      "class_type": "LatentCut",
+      "inputs": {
+        "samples": [
+          "20",
+          0
+        ],
+        "dim": "t",
+        "index": 1,
+        "amount": 16384
+      }
+    },
+    "22": {
+      "class_type": "LatentCutToBatch",
+      "inputs": {
+        "samples": [
+          "21",
+          0
+        ],
+        "dim": "t",
+        "slice_size": 1
+      }
+    },
+    "90": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": [
+          "22",
+          0
+        ],
+        "vae": [
+          "3",
+          0
+        ]
+      }
+    },
+    "99": {
+      "class_type": "SaveImage",
+      "inputs": {
+        "images": [
+          "90",
+          0
+        ],
+        "filename_prefix": "Studio"
+      }
+    }
+  },
+  "mapping": {
+    "image": "6.image",
+    "prompt": "4.text",
+    "negative_prompt": "5.text",
+    "seed": "20.seed",
+    "steps": "20.steps",
+    "cfg": "20.cfg",
+    "sampler": "20.sampler_name",
+    "scheduler": "20.scheduler"
+  },
+  "defaults": {},
+  "downloads": {
+    "diffusion_models/qwen_image_layered_bf16.safetensors": "https://huggingface.co/Comfy-Org/Qwen-Image-Layered_ComfyUI/resolve/main/split_files/diffusion_models/qwen_image_layered_bf16.safetensors",
+    "text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors": "https://huggingface.co/Comfy-Org/HunyuanVideo_1.5_repackaged/resolve/main/split_files/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors",
+    "vae/qwen_image_layered_vae.safetensors": "https://huggingface.co/Comfy-Org/Qwen-Image-Layered_ComfyUI/resolve/main/split_files/vae/qwen_image_layered_vae.safetensors"
+  },
+  "import_notes": "按参考图分解为 3 层 PNG。提示词描述整体画面。"
+}

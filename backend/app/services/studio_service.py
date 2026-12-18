@@ -6,6 +6,7 @@ import copy
 import html
 import io
 import json
+import logging
 import math
 import mimetypes
 import re
@@ -14,11 +15,13 @@ import time
 import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from weakref import WeakValueDictionary
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import get_settings
+from ..db import get_session_factory
 from ..models import (
     ColabAccount,
     GalleryAsset,
@@ -26,6 +29,7 @@ from ..models import (
     StudioProject,
     StudioTask,
     StudioWorkflow,
+    new_id,
     utcnow,
 )
 from ..schemas import (
@@ -46,7 +50,13 @@ from .comfyui_service import (
     comfyui_service,
     patch_comfyui_workflow,
 )
+from . import studio_profiles
+from .studio_pipeline import compose_video
 from .studio_library import (
+    EXTRA_FIELDS,
+    MEDIA_KINDS,
+    WorkflowBuildError,
+    LTX_FIRST_FRAME_NODE,
     MEDIA_PARAMS,
     adapt_to_installed_nodes,
     apply_h3_frame_interpolation,
@@ -58,6 +68,7 @@ from .studio_library import (
     parse_mapping,
     required_models,
     wire_h3_media,
+    wire_ltx_first_frame,
 )
 
 # Engine presets that run whatever workflow of that engine the ComfyUI machine has (see
@@ -384,10 +395,25 @@ _EMBEDDED_EXTRA_INPUTS = {
 }
 
 # Graph parameters that only mean something where a workflow's mapping gives them a target input.
-_MAPPED_ONLY_PARAMS = ("steps", "cfg", "shift", "sampler", "scheduler", "denoise", "grow_mask_by", "frames")
+_MAPPED_ONLY_PARAMS = ("steps", "cfg", "shift", "sampler", "scheduler", "denoise", "grow_mask_by", "frames", *EXTRA_FIELDS)
 
 _IMAGE_LOADER_INPUTS = {"LoadImage": "image", "LoadImageMask": "image"}
 _VIDEO_LOADER_INPUTS = {"LoadVideo": "file", "VHS_LoadVideo": "video"}
+_ACTIVE_COMFY = ("running", "queuing_gpu", "provisioning", "launching_notebook", "waiting_drive_auth")
+_MAX_JOB_SECONDS = 6 * 3600
+_UNCONFIRMED_SECONDS = 600
+_MISSING_JOB_SECONDS = 120
+
+
+def _media_type(filename: str, kind: str) -> str:
+    # MIME databases vary by host (notably GLB, FLAC and Opus). Do not render unknown files as images.
+    suffix = Path(filename).suffix.lower()
+    known = {".glb": "model/gltf-binary", ".flac": "audio/flac", ".opus": "audio/ogg", ".m4a": "audio/mp4"}
+    mime = known.get(suffix) or mimetypes.guess_type(filename)[0]
+    if mime and mime.startswith(("video/", "image/", "audio/", "model/")):
+        return mime
+    return {"video": "video/mp4", "audio": "audio/flac", "image": "image/png", "gif": "image/gif",
+            "model": "model/gltf-binary"}.get(kind, "application/octet-stream")
 
 
 def _studio_media_dir() -> Path:
@@ -462,6 +488,17 @@ def align_h3_frames(frames: int) -> int:
     return min(aligned, 3592)  # 5 + 17*211 = 3592 <= 3600
 
 
+def align_ltx_dimension(val: int) -> int:
+    """LTX-2.5 two-pass graphs render at half size first, so the output is a multiple of 64."""
+    return max(128, int(round(val / 64.0)) * 64)
+
+
+def align_ltx_frames(frames: int) -> int:
+    """Align a frame count upward to LTX's 8k + 1 constraint (max 481, about 20 s at 24 fps)."""
+    clamped = max(9, min(int(frames), 481))
+    return 1 + 8 * math.ceil((clamped - 1) / 8.0)
+
+
 def align_seedvr2_batch_frames(frames: int) -> int:
     clamped = max(1, min(int(frames), 65))
     if (clamped - 1) % 4 == 0:
@@ -477,7 +514,8 @@ def align_studio_params(
     defaults = _safe_json_loads(workflow.default_params_json, {})
     if not isinstance(defaults, dict):
         defaults = {}
-    params: Dict[str, Any] = dict(defaults)
+    # Imported defaults describe graph parameters, not private queue state or dispatch permissions.
+    params: Dict[str, Any] = {k: v for k, v in defaults.items() if not k.startswith("_")}
     notes: List[str] = []
 
     for field in (
@@ -498,9 +536,10 @@ def align_studio_params(
         "seedvr2_preset",
         "moss_variant",
         "guide_tail_frames",
+        *EXTRA_FIELDS,
     ):
         val = getattr(req, field, None)
-        if val is not None:
+        if field != "tracks" and val is not None:
             params[field] = val
 
     if params.get("seed") is None:
@@ -509,7 +548,7 @@ def align_studio_params(
     engine = (workflow.engine_family or "generic").lower()
 
     # 1. MiniMax H3 hard constraints: width/height multiples of 32, frames = 5 + 17k at 24fps
-    if engine == "minimax_h3":
+    if engine in ("minimax_h3", "pi_h3", "h3_pose"):
         orig_w = int(params.get("width") or 1280)
         orig_h = int(params.get("height") or 736)
         new_w = align_h3_dimension(orig_w)
@@ -526,6 +565,39 @@ def align_studio_params(
         params["frames"] = new_f
         params["fps"] = 24
         params["actual_duration_sec"] = round(new_f / 24.0, 2)
+
+    elif engine in ("ltx25", "wan22"):
+        step = studio_profiles.dimension_step(workflow.slug, engine)
+        orig_w, orig_h = int(params.get("width") or 1280), int(params.get("height") or 704)
+        new_w, new_h = (max(128, round(x / step) * step) for x in (orig_w, orig_h))
+        if (new_w, new_h) != (orig_w, orig_h):
+            notes.append(f"分辨率已对齐至 {step} 倍数：{orig_w}×{orig_h} → {new_w}×{new_h}")
+        params.update(width=new_w, height=new_h)
+        mapping = _safe_json_loads(workflow.param_mapping_json, {})
+        if not mapping or "frames" in mapping:
+            orig_f = int(params.get("frames") or 121)
+            if engine == "ltx25":
+                new_f = align_ltx_frames(orig_f)
+            else:
+                new_f = 1 + 4 * math.ceil((max(5, min(481, orig_f)) - 1) / 4)
+            if new_f != orig_f:
+                rule = "8k+1" if engine == "ltx25" else "4k+1"
+                notes.append(f"帧数已对齐至 {rule}：{orig_f} → {new_f} 帧")
+            fps = defaults.get("fps", 24)
+            if not isinstance(fps, (float, int)) or not 1 <= fps <= 120:
+                raise ValueError("工作流帧率应为 1–120 fps")
+            params.update(frames=new_f, fps=fps)
+            params["actual_duration_sec"] = round(new_f / params["fps"], 2)
+        else:
+            params.pop("fps", None)
+
+    elif engine in ("ace_step", "mmaudio", "void"):
+        duration = params.get("duration_sec")
+        if duration is None or duration < (1 if engine == 'ace_step' else 0.1):
+            raise ValueError("请设置有效片段时长（音乐至少 1 秒）")
+        if engine == 'mmaudio' and duration > 8:
+            raise ValueError("MMAudio 每次最多处理 8 秒，请缩短片段")
+        params["actual_duration_sec"] = duration
 
     # 2. MOSS Base / SFT recommendations & anti-footgun guardrails
     elif engine == "moss":
@@ -575,6 +647,13 @@ def align_studio_params(
             notes.append(f"SeedVR2 时序批帧已对齐至 4k+1：{orig_bf} → {new_bf}")
         params["batch_frames"] = new_bf
 
+    if "tracks" in _safe_json_loads(workflow.param_mapping_json, {}):
+        if not req.tracks or any(not 2 <= len(track) <= 512 for track in req.tracks):
+            raise ValueError("请在首帧上画出运动轨迹，每条轨迹需要 2–512 个点。")
+        if not params.get("width") or not params.get("height"):
+            raise ValueError("轨迹工作流需要明确的输出尺寸")
+        params["tracks"] = [[point.model_dump() for point in path] for path in req.tracks]
+
     # 4. LoRA slots & references
     if req.loras:
         params["loras"] = [l.model_dump() for l in req.loras]
@@ -586,6 +665,12 @@ def align_studio_params(
         params["reference_asset_ids"] = list(req.reference_asset_ids)
     if req.mask_asset_id:
         params["mask_asset_id"] = req.mask_asset_id
+    if req.media:
+        params["media"] = req.media
+    if req.postprocess:
+        params["postprocess"] = req.postprocess
+    if req.segment_sec:
+        params["segment_sec"] = req.segment_sec
 
     return params, notes
 
@@ -621,7 +706,7 @@ def apply_loras_to_graph(graph: Dict[str, Any], loras: List[Dict[str, Any]]) -> 
             inputs = node.setdefault("inputs", {})
             inputs["lora_name"] = str(lora["name"])
             inputs["strength_model"] = sm
-            if node.get("class_type") != "LoraLoaderModelOnly":
+            if node.get("class_type") not in ("LoraLoaderModelOnly", "LTXICLoRALoaderModelOnly"):
                 inputs["strength_clip"] = sc
             changes.append(f"{node_id}.lora({lora['name']}@{sm:.2f})")
         elif enabled:
@@ -890,15 +975,21 @@ class StudioService:
 
     def __init__(self) -> None:
         self._embedded_graphs_synced = False
+        self._seed_lock = asyncio.Lock()
+        self._task_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+    def task_lock(self, task_id: str) -> asyncio.Lock:
+        return self._task_locks.setdefault(task_id, asyncio.Lock())
 
     async def ensure_seeded(self, db: AsyncSession) -> None:
-        wf_count = (await db.execute(select(func.count(StudioWorkflow.id)))).scalar_one() or 0
-        proj_count = (await db.execute(select(func.count(StudioProject.id)))).scalar_one() or 0
-        if wf_count == 0 or proj_count == 0:
-            await self.seed_defaults(db)
-        if not self._embedded_graphs_synced:
-            await self.sync_builtin_workflows(db)
-            self._embedded_graphs_synced = True
+        async with self._seed_lock:
+            if not self._embedded_graphs_synced:
+                await self.sync_builtin_workflows(db)
+                self._embedded_graphs_synced = True
+            elif not await db.scalar(select(StudioWorkflow.id).limit(1)) or not await db.scalar(
+                select(StudioProject.id).limit(1)
+            ):
+                await self.seed_defaults(db)
 
     @staticmethod
     def _apply_bundled_meta(wf: StudioWorkflow, meta: Dict[str, Any]) -> None:
@@ -1030,6 +1121,7 @@ class StudioService:
             comfy_templates=templates if graph_source == "comfy_template" else [],
             param_mapping=mapping,
             required_models=required_models(graph) if executable else [],
+            preparation=studio_profiles.preparation(wf.slug, bundle_digest(graph, mapping)) if wf.is_builtin else {},
             default_params=_safe_json_loads(wf.default_params_json, {}),
             lora_slots=loras,
             tags=_safe_json_loads(wf.tags_json, []),
@@ -1119,6 +1211,7 @@ class StudioService:
             if isinstance(snap, dict)
             else {},
             alignment_notes=[str(n) for n in notes] if isinstance(notes, list) else [],
+            dispatch_when_ready=bool(isinstance(snap, dict) and snap.get("_dispatch_when_ready")),
             remote_prompt_id=task.remote_prompt_id,
             progress_pct=task.progress_pct,
             stage_timings=_safe_json_loads(task.stage_timings_json, {}),
@@ -1182,6 +1275,13 @@ class StudioService:
             if graph_is_executable(base_graph)
             else {}
         )
+        profile = studio_profiles.preparation(wf.slug, bundle_digest(base_graph, mapping)) if wf.is_builtin else {}
+        if req.auto_precision and (not profile.get('precision_pair') or req.node_overrides):
+            raise ValueError('自动精度仅适用于未覆盖节点的内置 LTX 双精度工作流')
+        if req.media and (set(req.media) - (set(mapping) & set(MEDIA_PARAMS))):
+            raise ValueError('工作流没有对应的素材输入，请重新选择素材')
+        if req.segment_sec and not profile:
+            raise ValueError('仅支持内置后处理图分段')
         if mapping:
             # The workflow says exactly which node inputs each parameter controls: write those and
             # nothing else, and keep parameters it has no input for out of the recorded snapshot.
@@ -1190,11 +1290,21 @@ class StudioService:
                     aligned_params.pop(key, None)
             if req.negative_prompt.strip() and "negative_prompt" not in mapping:
                 notes.append("该工作流没有负向提示词输入，负向提示词未使用")
+            if profile:
+                for field in ("width", "height", "seed"):
+                    if field not in mapping:
+                        aligned_params.pop(field, None)
             patched_graph = copy.deepcopy(base_graph)
+            mapped = {**aligned_params, "prompt": req.prompt, "negative_prompt": req.negative_prompt}
+            if "tracks" in mapping and req.tracks:
+                width, height = aligned_params["width"], aligned_params["height"]
+                mapped["tracks"] = json.dumps([[
+                    {"x": round(p.x * (width - 1)), "y": round(p.y * (height - 1))} for p in path
+                ] for path in req.tracks])
             apply_param_mapping(
                 patched_graph,
                 mapping,
-                {**aligned_params, "prompt": req.prompt, "negative_prompt": req.negative_prompt},
+                mapped,
             )
             patched_graph, _ = patch_comfyui_workflow(patched_graph, node_overrides=req.node_overrides)
         else:
@@ -1215,7 +1325,22 @@ class StudioService:
         if aligned_params.get("loras"):
             patched_graph, _ = apply_loras_to_graph(patched_graph, aligned_params["loras"])
 
+        notes.extend(compose_video(patched_graph, wf.slug, aligned_params, req.postprocess, req.segment_sec))
         snap_to_store = dict(aligned_params)
+        if req.auto_precision:
+            snap_to_store["auto_precision"] = True
+            # Freeze both loader choices now, never rebuild a queued graph from an edited workflow.
+            choices = {}
+            for precision in ("int8", "bf16"):
+                slug = wf.slug.rsplit('-', 1)[0] + '-' + precision
+                meta = studio_profiles.catalog()[slug]
+                choices[slug] = {"name": meta["name"], "loaders": {
+                    key: node["inputs"] for key, node in meta["bundled_graph"].items()
+                    if node["class_type"] in ("UNETLoader", "CLIPLoader")
+                }}
+            snap_to_store["_precision_choices"] = choices
+        if profile:
+            snap_to_store["_first_party"] = True
         snap_to_store["_alignment_notes"] = notes
         if mapping:
             # Media inputs are wired when the task is dispatched; remember which loaders they belong to.
@@ -1228,24 +1353,30 @@ class StudioService:
             snap_to_store["node_overrides"] = dict(req.node_overrides)
 
         # Resolve target runtime if omitted (pick running ComfyUI runtime if available)
-        runtime_id = req.runtime_id
+        runtime_id = req.runtime_id or None
         account_id = req.account_id or ""
         if runtime_id:
-            rt = await db.get(RuntimeInstance, runtime_id)
-            if rt:
-                account_id = account_id or rt.account_id
+            rt = await db.get(RuntimeInstance, runtime_id, populate_existing=True)
+            if rt is None or rt.service_type != "comfyui" or (account_id and rt.account_id != account_id):
+                raise ValueError("目标 ComfyUI 实例不存在或与账户不匹配")
+            if rt.status not in _ACTIVE_COMFY:
+                raise ValueError("目标 ComfyUI 实例已结束，请重新选择实例")
+            account_id = rt.account_id
         else:
             q = select(RuntimeInstance).where(
-                RuntimeInstance.status == "running",
+                RuntimeInstance.status.in_(_ACTIVE_COMFY),
                 RuntimeInstance.service_type == "comfyui",
             )
             if account_id:
                 q = q.where(RuntimeInstance.account_id == account_id)
-            rt = (await db.execute(q.order_by(RuntimeInstance.started_at.desc()))).scalars().first()
+            rt = (await db.execute(q.order_by((RuntimeInstance.status == "running").desc(), RuntimeInstance.created_at.desc()))).scalars().first()
             if rt:
                 runtime_id = rt.id
                 account_id = rt.account_id
 
+        # Do not attach an unbound snapshot to a future stranger's GPU.
+        if req.auto_dispatch and runtime_id:
+            snap_to_store["_dispatch_when_ready"] = True
         title = req.title.strip() or (req.prompt.strip()[:42] if req.prompt.strip() else wf.name)
         task = StudioTask(
             project_id=proj.id if proj else None,
@@ -1267,27 +1398,83 @@ class StudioService:
         await db.refresh(task)
 
         if req.auto_dispatch and (
-            runtime_id is not None or get_settings().colab_provider.strip().lower() == "mock"
+            (runtime_id is not None and rt.status == 'running')
+            or (not runtime_id and get_settings().colab_provider.strip().lower() == "mock")
         ):
-            task = await self.dispatch_task(db, task.id)
+            async with self.task_lock(task.id):
+                task = await self._dispatch_locked(db, task.id, automatic=True, wait_seconds=5.0)
         return task
 
-    async def dispatch_task(self, db: AsyncSession, task_id: str) -> StudioTask:
-        task = await db.get(StudioTask, task_id)
+    async def dispatch_task(self, db: AsyncSession, task_id: str, *, background: bool = False) -> StudioTask:
+        lock = self.task_lock(task_id)
+        # A second click while a submission is in flight should observe its result, not retry a failure.
+        automatic = background or lock.locked()
+        async with lock:
+            return await self._dispatch_locked(db, task_id, automatic=automatic, wait_seconds=0 if background else 5.0)
+
+    async def _dispatch_locked(
+        self, db: AsyncSession, task_id: str, *, automatic: bool, wait_seconds: float,
+    ) -> StudioTask:
+        task = await db.get(StudioTask, task_id, populate_existing=True)
         if task is None:
             raise KeyError(f"Studio task not found: {task_id}")
-        if task.status in ("completed", "canceled"):
+        if task.status != "queued" and (automatic or task.status != "failed"):
             return task
-
-        t0 = time.monotonic()
-        task.status = "running"
-        task.started_at = utcnow()
-        task.progress_pct = 15
-        await db.commit()
-
         snap = _safe_json_loads(task.params_snapshot_json, {})
+        is_mock = comfyui_service._is_mock_mode()
+        rt = await db.get(RuntimeInstance, task.runtime_id, populate_existing=True) if task.runtime_id else None
+        if rt and task.account_id and task.account_id != rt.account_id:
+            return await self._fail_task(db, task, "目标 ComfyUI 实例与账户不匹配，未提交任务。")
+        if not automatic:
+            # A manual retry can rebind a stopped runtime, but never cross the original account.
+            if not task.runtime_id or (task.account_id and (not rt or rt.status not in _ACTIVE_COMFY)):
+                q = select(RuntimeInstance).where(
+                    RuntimeInstance.status == "running", RuntimeInstance.service_type == "comfyui"
+                )
+                if task.account_id:
+                    q = q.where(RuntimeInstance.account_id == task.account_id)
+                rt = await db.scalar(q.order_by(RuntimeInstance.started_at.desc()).limit(1))
+            if rt and rt.status in _ACTIVE_COMFY:
+                task.runtime_id, task.account_id = rt.id, rt.account_id
+                snap["_dispatch_when_ready"] = True
+                task.params_snapshot_json = json.dumps(snap, ensure_ascii=False)
+                task.status, task.progress_pct = "queued", 0
+                task.started_at = task.completed_at = None
+                task.error_message = task.remote_prompt_id = ""
+                task.stage_timings_json = "{}"
+                await db.commit()
+        if task.runtime_id and (not rt or rt.service_type != "comfyui" or rt.status not in _ACTIVE_COMFY):
+            return await self._fail_task(db, task, "目标 ComfyUI 实例已结束或与账户不匹配，未提交任务。")
+        if rt is None and not is_mock:
+            task.error_message = "暂无运行中的 ComfyUI GPU 实例，任务已保留在快照队列中，开机后可点「派发执行」"
+            await db.commit()
+            return task
+        if rt is not None:
+            if rt.status != "running":
+                return task
+            # New submissions must not jump ahead of snapshots waiting for the GPU to start.
+            earlier = await db.scalars(select(StudioTask.params_snapshot_json).where(
+                StudioTask.runtime_id == rt.id, StudioTask.status == "queued", StudioTask.created_at < task.created_at,
+            ))
+            if any(_safe_json_loads(raw, {}).get("_dispatch_when_ready") for raw in earlier):
+                return task
+
+        # Serialize the claim itself in SQLite (including separate StudioService instances). Never
+        # hold a write transaction over HTTP: after a crash, a running row is polled, not resubmitted.
+        claim = update(StudioTask).where(StudioTask.id == task.id, StudioTask.status == task.status)
+        if rt is not None:
+            busy = select(StudioTask.id).where(StudioTask.runtime_id == rt.id, StudioTask.status == "running")
+            claim = claim.where(~busy.exists())
+        t0 = time.monotonic()
+        claimed = await db.execute(claim.values(
+            status="running", started_at=utcnow(), progress_pct=15, error_message="", remote_prompt_id="",
+            completed_at=None, stage_timings_json="{}",
+        ).execution_options(synchronize_session=False))
+        await db.commit()
+        await db.refresh(task)
+        if not claimed.rowcount:
+            return task
         frozen_graph = _safe_json_loads(task.frozen_graph_json, DEFAULT_MOCK_WORKFLOW_GRAPH)
-        is_mock = get_settings().colab_provider.strip().lower() == "mock"
 
         account_name = ""
         if task.account_id:
@@ -1296,15 +1483,18 @@ class StudioService:
                 account_name = acc.name
 
         try:
-            rt = await db.get(RuntimeInstance, task.runtime_id) if task.runtime_id else None
-            if rt is not None and rt.status == "running":
+            if rt is not None:
+                if snap.get('_precision_choices'):
+                    await self._choose_precision(rt, task, snap, frozen_graph, is_mock)
+                    task.params_snapshot_json = json.dumps(snap, ensure_ascii=False)
+                    task.frozen_graph_json = json.dumps(frozen_graph, ensure_ascii=False)
                 if not is_mock:
                     dispatch_notes: List[str] = []
                     graph_before = json.dumps(frozen_graph, sort_keys=True)
                     if not graph_is_executable(frozen_graph):
                         # No embedded runnable graph: use the editor-format workflow imported into
                         # Studio, or this engine's workflow file saved on the ComfyUI machine.
-                        frozen_graph, dispatch_notes = await self._resolve_runnable_graph(db, rt, task, snap)
+                        frozen_graph, dispatch_notes = await self._resolve_runnable_graph(rt, task, snap)
                     if isinstance(snap, dict):
                         dispatch_notes += await self._attach_reference_media(db, rt, frozen_graph, snap)
                         dispatch_notes += await self._adapt_graph_to_runtime(rt, frozen_graph, snap)
@@ -1323,67 +1513,78 @@ class StudioService:
                         workflow_json=frozen_graph,
                     ),
                 )
+                if not queued.prompt_id:
+                    raise RuntimeError("ComfyUI 未返回任务 ID，请先核对执行历史，未自动重试。")
                 task.remote_prompt_id = queued.prompt_id
-                task.progress_pct = 60
+                task.progress_pct = 75
+                task.stage_timings_json = json.dumps({"dispatch_ms": round((time.monotonic() - t0) * 1000)})
                 await db.commit()
+                return await self._refresh_locked(db, task, wait_seconds=wait_seconds)
 
-                res = await comfyui_service.get_job_result(db, rt.id, queued.prompt_id, wait_seconds=5.0)
-                if res.status == "completed" and res.outputs:
-                    await self._archive_outputs_for_task(
-                        db, task, snap, account_name, res.outputs, is_mock=is_mock
-                    )
-                    task.status = "completed"
-                    task.progress_pct = 100
-                    task.completed_at = utcnow()
-                elif res.status == "error":
-                    task.status = "failed"
-                    task.error_message = f"ComfyUI execution error: {res.messages}"
-                    task.completed_at = utcnow()
-                else:
-                    task.progress_pct = 75
-            elif is_mock:
-                # Offline mock studio preview synthesis so Gallery & OpenAI image API work even with GPU off!
-                task.remote_prompt_id = f"mock-studio-{secrets.token_hex(5)}"
-                await self._archive_mock_local_asset(db, task, snap, account_name)
-                task.status = "completed"
-                task.progress_pct = 100
-                task.completed_at = utcnow()
-            else:
-                task.status = "queued"
-                task.progress_pct = 0
-                task.error_message = "暂无运行中的 ComfyUI GPU 实例，任务已保留在快照队列中，开机后可点「派发执行」"
-                await db.commit()
-                await db.refresh(task)
-                return task
-
-            elapsed_ms = int((time.monotonic() - t0) * 1000)
-            task.stage_timings_json = json.dumps(
-                {"total_ms": elapsed_ms, "mode": "mock" if is_mock else "comfyui"}
-            )
+            # Offline mock studio preview synthesis so Gallery & OpenAI image API work even with GPU off!
+            task.remote_prompt_id = f"mock-studio-{secrets.token_hex(5)}"
+            db.add(await self._archive_mock_local_asset(db, task, snap, account_name))
+            task.status = "completed"
+            task.progress_pct = 100
+            task.completed_at = utcnow()
+            task.stage_timings_json = json.dumps({"total_ms": round((time.monotonic() - t0) * 1000), "mode": "mock"})
             await db.commit()
-            await db.refresh(task)
             return task
         except Exception as exc:
-            task.status = "failed"
-            task.error_message = str(exc)
-            task.completed_at = utcnow()
-            await db.commit()
-            await db.refresh(task)
-            return task
+            # A preflight or upstream error does not invalidate the transaction. Rolling back there
+            # would expire unrelated async ORM records used by batch submissions and the gateway.
+            if not db.is_active:
+                await db.rollback()
+                await db.refresh(task)
+            return await self._fail_task(db, task, str(exc))
+
+    @staticmethod
+    async def _fail_task(db: AsyncSession, task: StudioTask, message: str) -> StudioTask:
+        task.status = "failed"
+        task.error_message = message
+        task.completed_at = utcnow()
+        await db.commit()
+        return task
+
+    async def _choose_precision(self, rt, task, snap, graph, is_mock):
+        config = _safe_json_loads(rt.params_json, {})
+        variant = config.get('LTX25_VARIANT', '') if config.get('DOWNLOAD_LTX25') else ''
+        choices = snap['_precision_choices']
+        prepared = [slug for slug in config.get('_studio_workflows', []) if slug in choices]
+        target = studio_profiles.precision_slug(task.workflow_slug, rt.gpu_type, config.get('_studio_vram_mb'), variant)
+        if len(prepared) == 1:
+            target = prepared[0]
+        if not is_mock and not variant:
+            try:
+                info = await comfyui_service.get_object_info(rt)
+            except Exception:
+                info = {}
+            def missing(slug):
+                return studio_profiles.missing_models({
+                    k: {"inputs": v, "class_type": graph[k]['class_type']}
+                    for k, v in choices[slug]['loaders'].items()
+                }, info)
+            if missing(target):
+                other = next(slug for slug in choices if slug != target)
+                if not missing(other) and (other.endswith('int8') or rt.gpu_type in ('G4', 'H100')):
+                    target = other
+        if target not in choices:
+            raise WorkflowBuildError('无法为此快照匹配精度')
+        for key, inputs in choices[target]['loaders'].items():
+            graph[key]['inputs'].update(inputs)
+        task.workflow_slug, task.workflow_name = target, choices[target]['name']
+        snap['_alignment_notes'].append(f'实际 GPU {rt.gpu_type}，自动选择 {target}')
 
     async def _resolve_runnable_graph(
         self,
-        db: AsyncSession,
         rt: RuntimeInstance,
         task: StudioTask,
         snap: Dict[str, Any],
     ) -> Tuple[Dict[str, Any], List[str]]:
         """Build the graph actually sent to ComfyUI for a task whose workflow has no API graph."""
         notes: List[str] = []
-        wf = (
-            await db.execute(select(StudioWorkflow).where(StudioWorkflow.slug == task.workflow_slug))
-        ).scalar_one_or_none()
-        source = _safe_json_loads(wf.workflow_json, {}) if wf is not None else {}
+        # Editor JSON is frozen too: a replacement while the GPU is pending must not change a job.
+        source = _safe_json_loads(task.frozen_graph_json, {})
 
         if is_ui_workflow(source):
             raw = source
@@ -1445,12 +1646,51 @@ class StudioService:
         if asset is None:
             return None, ""
         if asset.local_path and Path(asset.local_path).is_file():
-            content = Path(asset.local_path).read_bytes()
+            content = await asyncio.to_thread(Path(asset.local_path).read_bytes)
         elif asset.remote_url:
             content = await comfyui_service.download(asset.remote_url)
         else:
             return asset, ""
         return asset, await comfyui_service.upload_input_file(rt, f"{asset.id}_{asset.filename}", content)
+
+    async def _wire_roles(
+        self, db: AsyncSession, rt: RuntimeInstance, prompt: Dict[str, Any], snap: Dict[str, Any],
+    ) -> List[str]:
+        def compatible(asset: GalleryAsset, kind: str) -> bool:
+            return asset.kind == kind or (kind == "image" and asset.kind == "gif")
+
+        targets = snap['_media_targets']
+        assigned = dict(snap.get('media') or {})
+        # Old clients supply a single ordered list. Match by kind, preserving order within each kind.
+        for asset_id in snap.get('reference_asset_ids', []):
+            if asset_id in assigned.values():
+                continue
+            asset = await db.get(GalleryAsset, asset_id)
+            if asset:
+                for role, kind in MEDIA_KINDS.items():
+                    if role in targets and role not in assigned and compatible(asset, kind):
+                        assigned[role] = asset_id
+                        break
+        labels = {'image': '首帧 / 参考图', 'last_image': '尾帧 / 第二张图片', 'audio': '音频',
+                  'source_video': '源视频', 'mask_video': '蒙版视频'}
+        for role in targets:
+            asset = await db.get(GalleryAsset, assigned[role]) if assigned.get(role) else None
+            if not asset or not compatible(asset, MEDIA_KINDS[role]):
+                raise WorkflowBuildError(f'需要{labels[role]}，请从图库选择对应类型的素材。')
+            if not asset.remote_url and not (asset.local_path and Path(asset.local_path).is_file()):
+                raise WorkflowBuildError(f'{labels[role]}文件不可读取，请重新上传。')
+        uploaded, notes = {}, []
+        for role, slots in targets.items():
+            asset_id = assigned[role]
+            if asset_id not in uploaded:
+                _, uploaded[asset_id] = await self._upload_asset(db, rt, asset_id)
+            if not uploaded[asset_id]:
+                raise WorkflowBuildError(f'{labels[role]}文件不可读取，请重新上传。')
+            for slot in slots:
+                node, key = slot.split('.', 1)
+                prompt[node]['inputs'][key] = uploaded[asset_id]
+            notes.append(f'{labels[role]}已接入 {", ".join(slots)}')
+        return notes
 
     async def _attach_reference_media(
         self,
@@ -1460,10 +1700,16 @@ class StudioService:
         snap: Dict[str, Any],
     ) -> List[str]:
         """Upload the task's mask and reference images/videos to ComfyUI and point loaders at them."""
+        if snap.get('_media_targets') and (snap.get('_first_party') or snap.get('media') or
+                                           {'audio', 'mask_video'} & snap['_media_targets'].keys()):
+            return await self._wire_roles(db, rt, prompt, snap)
         asset_ids = [str(a) for a in (snap.get("reference_asset_ids") or []) if a]
         mask_id = str(snap.get("mask_asset_id") or "")
         is_h3 = bool(h3_video_nodes(prompt))
-        if not asset_ids and not mask_id and not is_h3:
+        is_ltx_i2v = any(
+            isinstance(n, dict) and n.get("class_type") == LTX_FIRST_FRAME_NODE for n in prompt.values()
+        )
+        if not asset_ids and not mask_id and not is_h3 and not is_ltx_i2v:
             return []
 
         def loaders(table: Dict[str, str]) -> List[Tuple[str, str]]:
@@ -1515,7 +1761,7 @@ class StudioService:
         if is_h3:
             # H3 graphs take an ordered set of reference images / keyframes and, for a continuation,
             # the previous clip: their loaders and guide nodes are built to match what was provided.
-            images = [name for asset, name in uploaded_media if asset.kind != "video"]
+            images = [name for asset, name in uploaded_media if asset.kind in ("image", "gif")]
             videos = [name for asset, name in uploaded_media if asset.kind == "video"]
             return notes + wire_h3_media(
                 prompt,
@@ -1524,9 +1770,12 @@ class StudioService:
                 continue_frames=int(snap["guide_tail_frames"]) if snap.get("guide_tail_frames") else None,
             )
 
+        if is_ltx_i2v:
+            return notes + wire_ltx_first_frame(prompt, [name for asset, name in uploaded_media if asset.kind in ("image", "gif")])
+
         unused = 0
         for asset, uploaded in uploaded_media:
-            slots = video_slots if asset.kind == "video" else image_slots
+            slots = video_slots if asset.kind == "video" else [] if asset.kind in ("audio", "model") else image_slots
             if not slots:
                 unused += 1
                 continue
@@ -1560,7 +1809,12 @@ class StudioService:
         except Exception:
             return notes  # the node definitions are only needed for optional adjustments
         # A workflow shipped with its own graph names its node packs: say which are missing up front.
-        return notes + adapt_to_installed_nodes(prompt, object_info, crf=crf, check_missing=mapped)
+        notes += adapt_to_installed_nodes(prompt, object_info, crf=crf, check_missing=mapped)
+        if snap.get('_first_party'):
+            missing = studio_profiles.missing_models(prompt, object_info)
+            if missing:
+                raise WorkflowBuildError('当前工作站缺少模型，请按工作流准备：' + '、'.join(missing))
+        return notes
 
     async def refresh_task(
         self,
@@ -1573,18 +1827,65 @@ class StudioService:
         ``dispatch_task`` only waits a few seconds; real image/video jobs take minutes, so without this
         the task would stay "running" forever and its artifacts would never reach the gallery.
         """
-        if task.status != "running" or not task.remote_prompt_id or not task.runtime_id:
+        if task.status != 'running':
             return task
-        rt = await db.get(RuntimeInstance, task.runtime_id)
-        if rt is None or rt.status != "running":
+        async with self.task_lock(task.id):
+            current = await db.get(StudioTask, task.id, populate_existing=True)
+            if current is None:  # deleted after the listing query
+                return task
+            return await self._refresh_locked(db, current, wait_seconds)
+
+    async def _refresh_locked(self, db: AsyncSession, task: StudioTask, wait_seconds: float) -> StudioTask:
+        if task.status != "running" or not task.runtime_id:
             return task
+        rt = await db.get(RuntimeInstance, task.runtime_id, populate_existing=True)
+        if (not rt or rt.status not in _ACTIVE_COMFY or rt.service_type != "comfyui"
+                or (task.account_id and task.account_id != rt.account_id)):
+            return await self._fail_task(db, task, "实例已结束，请核对 ComfyUI 历史；为避免重复扣费未自动重试。")
+        elapsed = (utcnow() - (task.started_at or task.created_at)).total_seconds()
+        if elapsed > _MAX_JOB_SECONDS or (not task.remote_prompt_id and elapsed > _UNCONFIRMED_SECONDS):
+            return await self._fail_task(db, task, "任务超时或提交状态不明，请核对 ComfyUI 历史；未自动重试。")
+        if not task.remote_prompt_id or rt.status != "running":
+            return task
+        timings = _safe_json_loads(task.stage_timings_json, {})
         try:
             res = await comfyui_service.get_job_result(
                 db, rt.id, task.remote_prompt_id, wait_seconds=wait_seconds
             )
+            # ComfyUI returns empty history both while rendering and when a prompt has vanished.
+            # Do not let polling an orphaned job keep the machine alive until the six-hour limit.
+            if (res.status == "queued" and elapsed >= _MISSING_JOB_SECONDS
+                    and elapsed - timings.get("last_queue_check_sec", 0) >= 60):
+                queue = await comfyui_service.get_queue_status(db, rt.id)
+                timings["last_queue_check_sec"] = int(elapsed)
+                if not queue.queue_running and not queue.queue_pending:
+                    # It may have completed between /history and /queue.
+                    res = await comfyui_service.get_job_result(db, rt.id, task.remote_prompt_id)
+                    if res.status == "queued":
+                        return await self._fail_task(db, task, "ComfyUI 队列与历史均未找到此任务，未自动重试。")
         except Exception:
-            # Transient upstream hiccup: keep the task running and let the next poll retry.
+            # Polls refresh runtime activity even if the endpoint is down. Bound that keepalive.
+            since = timings.setdefault("unreachable_since_sec", int(elapsed))
+            if elapsed - since >= _UNCONFIRMED_SECONDS:
+                return await self._fail_task(db, task, "ComfyUI 长时间无法连接，请核对执行历史；未自动重试。")
+            task.stage_timings_json = json.dumps(timings)
+            await db.commit()
             return task
+        timings.pop("unreachable_since_sec", None)
+        # ComfyUI exposes device-wide memory, not model/process attribution. Sample only while
+        # work is outstanding, independently of the history timeout and never on a mock GPU.
+        if (res.status in ("queued", "running") and not comfyui_service._is_mock_mode()
+                and elapsed - timings.get("last_memory_check_sec", 0) >= 20):
+            timings["last_memory_check_sec"] = int(elapsed)
+            try:
+                stats = await asyncio.wait_for(comfyui_service.get_queue_status(db, rt.id), 5)
+                total, free = stats.vram_total_mb, stats.vram_free_mb
+                if total and free is not None and 0 <= free <= total:
+                    timings["sampled_device_peak_mb"] = max(total - free, timings.get("sampled_device_peak_mb", 0))
+            except Exception:
+                pass  # Optional telemetry must not change the outcome of a render.
+        if res.status == "not_found":
+            return await self._fail_task(db, task, "ComfyUI 未找到此任务，未自动重试。")
 
         if res.status == "completed" and res.outputs:
             account_name = ""
@@ -1593,22 +1894,100 @@ class StudioService:
                 if acc:
                     account_name = acc.name
             snap = _safe_json_loads(task.params_snapshot_json, {})
-            is_mock = get_settings().colab_provider.strip().lower() == "mock"
-            await self._archive_outputs_for_task(
+            is_mock = comfyui_service._is_mock_mode()
+            created = await self._archive_outputs_for_task(
                 db, task, snap if isinstance(snap, dict) else {}, account_name, res.outputs, is_mock=is_mock
             )
+            if not created:
+                return await self._fail_task(db, task, "生成已结束但文件归档失败；请在关机前从 ComfyUI 下载。")
+            # An independent API worker may have collected this prompt, canceled it, or started a
+            # retry while files were streaming. Only the winning transaction publishes asset rows.
+            won = await db.execute(update(StudioTask).where(
+                StudioTask.id == task.id, StudioTask.status == "running",
+                StudioTask.remote_prompt_id == task.remote_prompt_id,
+            ).values(status="completed").execution_options(synchronize_session=False))
+            if not won.rowcount:
+                for asset in created:
+                    if asset.local_path:
+                        Path(asset.local_path).unlink(missing_ok=True)
+                        if is_mock:
+                            (_studio_media_dir() / f"{asset.id}.json").unlink(missing_ok=True)
+                await db.refresh(task)
+                await db.commit()
+                return task
+            db.add_all(created)
             task.status = "completed"
             task.progress_pct = 100
             task.completed_at = utcnow()
-        elif res.status == "error":
+        elif res.status in ("error", "completed"):
             task.status = "failed"
-            task.error_message = f"ComfyUI execution error: {res.messages}"
+            task.error_message = f"ComfyUI execution error: {res.messages}" if res.status == 'error' else '任务结束但未返回可归档的文件'
             task.completed_at = utcnow()
         else:
+            if timings != _safe_json_loads(task.stage_timings_json, {}):
+                task.stage_timings_json = json.dumps(timings)
+                await db.commit()
             return task
+        timings.pop("last_queue_check_sec", None)
+        timings.pop("last_memory_check_sec", None)
+        footprint = _safe_json_loads(rt.params_json, {}).get('_studio_model_bytes')
+        if footprint:
+            timings['station_model_bytes'] = footprint
+        if task.started_at:
+            elapsed = (task.completed_at - task.started_at).total_seconds()
+            timings.update(total_ms=round(elapsed * 1000), gpu=rt.gpu_type,
+                           mode='mock' if comfyui_service._is_mock_mode() else 'comfyui',
+                           estimated_cu=round(elapsed * rt.cu_rate_per_hour / 3600, 5))
+            if rt.allocated_at and rt.started_at:
+                timings['startup_ms'] = round((rt.started_at - rt.allocated_at).total_seconds() * 1000)
+        task.stage_timings_json = json.dumps(timings)
         await db.commit()
         await db.refresh(task)
         return task
+
+    async def process_queue(self) -> None:
+        """One pass of the durable queue. Never allocate a runtime, or retry an uncertain submission."""
+        factory = get_session_factory()
+        async with factory() as db:
+            rows = await db.execute(select(StudioTask.runtime_id, StudioTask.id, StudioTask.status).where(
+                StudioTask.runtime_id.is_not(None), StudioTask.status.in_(("queued", "running")),
+            ).order_by((StudioTask.status == "running").desc(), StudioTask.created_at))
+        by_runtime: dict[str, list[tuple[str, str]]] = {}
+        for runtime_id, task_id, state in rows:
+            by_runtime.setdefault(runtime_id, []).append((task_id, state))
+
+        async def advance_runtime(items: list[tuple[str, str]]) -> None:
+            busy = False
+            for task_id, state in items:
+                if busy and state == "queued":
+                    break
+                try:
+                    async with factory() as db:
+                        task = await db.get(StudioTask, task_id)
+                        if not task:
+                            continue
+                        if task.status == "running":
+                            current = await self.refresh_task(db, task)
+                            busy = busy or current.status == "running"
+                        elif task.status == "queued" and _safe_json_loads(
+                            task.params_snapshot_json, {}
+                        ).get("_dispatch_when_ready"):
+                            current = await self.dispatch_task(db, task_id, background=True)
+                            busy = current.status != "failed" or current.started_at is not None
+                except Exception:
+                    logging.getLogger(__name__).exception("Studio queue failed for task %s", task_id)
+                    break
+
+        # A slow upload or archive on one GPU must not delay polling all other accounts.
+        await asyncio.gather(*(advance_runtime(items) for items in by_runtime.values()))
+
+    async def run_queue(self) -> None:
+        while True:
+            await asyncio.sleep(5)
+            try:
+                await self.process_queue()
+            except Exception:
+                logging.getLogger(__name__).exception('Studio queue tick failed')
 
     async def wait_for_task(
         self,
@@ -1618,12 +1997,17 @@ class StudioService:
     ) -> StudioTask:
         """Block (up to ``timeout_seconds``) until a dispatched task reaches a terminal state."""
         deadline = time.monotonic() + max(0.0, timeout_seconds)
-        while task.status == "running" and task.remote_prompt_id:
+        while task.status in ("queued", "running"):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            task = await self.refresh_task(db, task, wait_seconds=min(remaining, 20.0))
-            if task.status == "running":
+            if task.status == "queued":
+                if not task.runtime_id or not _safe_json_loads(task.params_snapshot_json, {}).get("_dispatch_when_ready"):
+                    break
+                await db.refresh(task)
+            else:
+                task = await self.refresh_task(db, task, wait_seconds=min(remaining, 20.0))
+            if task.status in ("queued", "running"):
                 await asyncio.sleep(min(2.0, max(0.0, deadline - time.monotonic())))
         return task
 
@@ -1645,7 +2029,8 @@ class StudioService:
 
         media_dir = _studio_media_dir()
         asset_id = secrets.token_hex(6)
-        filename = f"{task.workflow_slug}_{asset_id}.svg"
+        safe_slug = re.sub(r"[^A-Za-z0-9._-]", "_", task.workflow_slug)
+        filename = f"{safe_slug}_{asset_id}.svg"
         content = _render_mock_svg_artifact(
             title=task.title,
             workflow_name=task.workflow_name,
@@ -1699,8 +2084,6 @@ class StudioService:
             ),
             tags_json=wf.tags_json if wf else "[]",
         )
-        db.add(asset)
-        await db.flush()
         return asset
 
     async def _archive_outputs_for_task(
@@ -1719,14 +2102,12 @@ class StudioService:
             return [asset]
 
         created: List[GalleryAsset] = []
-        width = int(snap.get("width") or 1024)
-        height = int(snap.get("height") or 768)
-        duration = float(snap["actual_duration_sec"]) if snap.get("actual_duration_sec") else None
+        width, height = snap.get('width'), snap.get('height')
+        duration = snap.get("actual_duration_sec")
         for out in outputs:
-            mime = mimetypes.guess_type(out.filename)[0] or (
-                "video/mp4" if out.kind == "video" else "audio/flac" if out.kind == "audio" else "image/png"
-            )
+            mime = _media_type(out.filename, out.kind)
             asset = GalleryAsset(
+                id=new_id(),
                 project_id=task.project_id,
                 task_id=task.id,
                 runtime_id=task.runtime_id or "",
@@ -1749,9 +2130,25 @@ class StudioService:
                 ),
                 tags_json="[]",
             )
-            db.add(asset)
+            # A container-local SSH port is unreachable from the browser and disappears on
+            # shutdown. Keep these assets in Studio, not just a link to the ephemeral VM.
+            if re.match(r"^http://127\.0\.0\.1:[0-9]+/view\?", out.view_url):
+                suffix = Path(out.filename).suffix.lower()
+                if not re.fullmatch(r"\.[a-z0-9]{1,8}", suffix):
+                    suffix = ".bin"
+                try:
+                    dest = _studio_media_dir() / f"{asset.id}{suffix}"
+                    asset.file_size_bytes = await comfyui_service.save_forwarded_video(out.view_url, dest)
+                except Exception as exc:
+                    snap.setdefault("_alignment_notes", []).append(
+                        f"文件已生成，但本地归档失败（{type(exc).__name__}），请在关机前从 ComfyUI 下载。"
+                    )
+                    task.params_snapshot_json = json.dumps(snap, ensure_ascii=False)
+                    continue  # A private loopback URL cannot stand in for an archived file.
+                else:
+                    asset.local_path = str(dest)
+                    asset.remote_url = ""
             created.append(asset)
-        await db.flush()
         return created
 
     async def save_uploaded_asset(
@@ -1775,10 +2172,16 @@ class StudioService:
 
         inferred_kind = kind
         low = safe_name.lower()
-        if low.endswith((".mp4", ".webm", ".mov")):
+        if low.endswith((".mp3", ".flac", ".ogg", ".opus", ".wav", ".m4a", ".aac")):
+            inferred_kind = "audio"
+        elif low.endswith((".mp4", ".webm", ".mov", ".mkv")):
             inferred_kind = "video"
         elif low.endswith(".gif"):
             inferred_kind = "gif"
+        elif low.endswith(".glb"):
+            inferred_kind = "model"
+        if inferred_kind in ("video", "audio", "model", "gif"):
+            content_type = _media_type(safe_name, inferred_kind)
 
         asset = GalleryAsset(
             id=asset_id,

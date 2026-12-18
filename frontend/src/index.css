@@ -86,7 +86,7 @@
 /* ---------- Speech page ---------- */
 
 /* Mark a field as invalid only after the user has interacted with it (never on first paint). */
-.speech-form :is(textarea, input, select):user-invalid {
+:is(.speech-form, .studio-form) :is(textarea, input, select):user-invalid {
   border-color: rgb(244 63 94 / 0.7);
 }
 

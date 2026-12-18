@@ -43,7 +43,7 @@ class _FinishedProcess:
         self.stdout = stdout
         self.returncode = returncode
 
-    async def communicate(self):
+    async def communicate(self, _input=None):
         return self.stdout, None
 
 
@@ -143,9 +143,9 @@ def test_usage_can_report_balance_without_an_hourly_rate():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cancel", [False, True])
-async def test_usage_stops_and_reaps_cli_before_cleaning_credentials(
-    cancel, test_settings, monkeypatch, usage_temp_dir
+@pytest.mark.parametrize("operation", ["usage_timeout", "usage_cancel", "probe_cancel"])
+async def test_stops_and_reaps_cli_before_cleaning_credentials(
+    operation, test_settings, monkeypatch, usage_temp_dir
 ):
     account = ColabAccount(
         id="usage-test", name="sleeper", encrypted_credentials=encrypt_secret(json.dumps({
@@ -162,7 +162,7 @@ async def test_usage_stops_and_reaps_cli_before_cleaning_credentials(
         def __init__(self, credentials):
             self.credentials = credentials
 
-        async def communicate(self):
+        async def communicate(self, _input=None):
             started.set()
             await stopped.wait()
             assert self.credentials.exists()
@@ -177,8 +177,12 @@ async def test_usage_stops_and_reaps_cli_before_cleaning_credentials(
         return RunningProcess(Path(kwargs["env"]["GOOGLE_APPLICATION_CREDENTIALS"]))
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    cancel = operation.endswith('_cancel')
     monkeypatch.setattr(colab_provider, "_USAGE_TIMEOUT_SECONDS", 5 if cancel else 0.01)
-    task = asyncio.create_task(colab_provider.RealColabCLIProvider().get_account_usage(account))
+    provider = colab_provider.RealColabCLIProvider()
+    task = asyncio.create_task(
+        provider.probe_gpu_metrics(account, 's') if operation == 'probe_cancel' else provider.get_account_usage(account)
+    )
     await asyncio.wait_for(started.wait(), 1)
     if cancel:
         task.cancel()

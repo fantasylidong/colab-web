@@ -582,6 +582,40 @@ async def test_exec_retries_a_dropped_kernel_connection_and_never_hangs(test_set
     assert rc == colab_provider._ABORTED_EXIT_CODE and "No output for" in lines[-1]
 
 
+@pytest.mark.asyncio
+async def test_cancelling_streaming_cli_reaps_pending_allocation(monkeypatch) -> None:
+    from app.services.colab_provider import RealColabCLIProvider
+
+    # Use a real, local process so a missing kill/wait can't hide behind a mocked CLI.
+    started = asyncio.Event()
+    child = await asyncio.create_subprocess_exec(
+        sys.executable, '-c', "import time; print('waiting', flush=True); time.sleep(60)",
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+    )
+
+    async def spawn(*args, **kwargs):
+        return child
+
+    async def on_log(line: str) -> None:
+        if line == 'waiting':
+            started.set()
+
+    monkeypatch.setattr(asyncio, 'create_subprocess_exec', spawn)
+    task = asyncio.create_task(RealColabCLIProvider()._run_streaming(['colab', 'new'], {}, on_log))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=5)
+        assert child.returncode is not None
+    finally:
+        if child.returncode is None:
+            child.kill()
+            await child.wait()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 async def _noop() -> None:
     return None
 
@@ -749,3 +783,95 @@ def test_external_llm_stations_offer_qwen4(test_settings) -> None:
     assert len(qwen4_presets) == 2 and llama["MODEL_PRESET"].default.startswith("DavidAU")
     assert llama["QWEN4_PROFILE"].default.startswith("stable") and len(llama["QWEN4_PROFILE"].choices) == 2
     assert llama["BINARY_CACHE_MAX_AGE_DAYS"].default == 7
+
+
+def test_gpu_profile_follows_the_assigned_card() -> None:
+    from app.services.orchestrator import params_for_gpu
+
+    profiles = {"A100": {"LTX25_VARIANT": "int8", "VRAM_MODE": "auto"}, "G4": {"LTX25_VARIANT": "bf16"}}
+    merged, applied = params_for_gpu(profiles, "a100", {"LTX25_VARIANT": "bf16", "PORT": 8188})
+    assert merged == {"LTX25_VARIANT": "int8", "VRAM_MODE": "auto", "PORT": 8188}
+    assert applied == {"LTX25_VARIANT": "int8", "VRAM_MODE": "auto"}
+    # A value the user chose for this launch wins over the profile.
+    merged, applied = params_for_gpu(profiles, "A100", {"LTX25_VARIANT": "bf16"}, pinned=["LTX25_VARIANT"])
+    assert merged["LTX25_VARIANT"] == "bf16" and applied == {"VRAM_MODE": "auto"}
+    assert params_for_gpu(profiles, "T4", {"X": 1}) == ({"X": 1}, {})
+
+
+def test_comfyui_gpu_profiles_name_real_notebook_choices(test_settings) -> None:
+    """Every per-GPU value in the manifest is one of the ComfyUI notebook's own form choices."""
+    nb = notebook_engine.get_notebook("ComfyUI_PRO6000_Video_Studio")
+    fields = {p.name: p for p in nb.params}
+    assert {"G4", "H100", "A100", "L4"} <= set(nb.gpu_params)
+    assert nb.gpu_params["A100"]["LTX25_VARIANT"].startswith("distilled-int8")
+    assert nb.gpu_params["G4"]["LTX25_VARIANT"].startswith("distilled-bf16")
+    for gpu, values in nb.gpu_params.items():
+        for name, value in values.items():
+            assert value in fields[name].choices, (gpu, name, value)
+
+
+def test_managed_comfy_launch_finishes_at_readiness(test_settings, tmp_path: Path) -> None:
+    """The interactive station used to block `colab exec` until it had unassigned the GPU."""
+    nb = notebook_engine.get_notebook("ComfyUI_PRO6000_Video_Studio")
+    original = Path(nb.path).read_bytes()
+    result = notebook_engine.build_patched_notebook(
+        nb.id, nb.gpu_params["L4"], {}, tmp_path / "managed.ipynb", selected_cells=[6]
+    )
+    patched = json.loads(result.read_text())
+    source = "".join(patched["cells"][1]["source"])
+    compile(source, "managed-launch", "exec")
+    assert Path(nb.path).read_bytes() == original
+    assert 'VRAM_MODE = "--lowvram' in source and 'comfy_cmd.append("--lowvram")' in source
+    assert "start_new_session=True" in source
+    assert "comfy_proc.wait()" not in source and "runtime.unassign()" not in source
+    assert "wait_and_expose" not in source and "idle_watchdog" not in source
+    assert source.index("/system_stats") < source.index("colab_web_emit('cell_ok'")
+    assert patched["metadata"]["colab_web"]["expected_cell_reports"] == 1
+
+
+@pytest.mark.asyncio
+async def test_comfy_fallback_persists_profile_only_on_runtime(db_session, monkeypatch) -> None:
+    from app.models import ColabAccount, NotebookLastConfig
+    from app.schemas import RuntimeLaunchRequest
+    from app.services.colab_provider import get_colab_provider
+    from app.services.orchestrator import orchestrator
+
+    account = ColabAccount(name="fallback-test")
+    db_session.add(account)
+    await db_session.commit()
+    nb = notebook_engine.get_notebook("ComfyUI_PRO6000_Video_Studio")
+    defaults = {p.name: p.default for p in nb.params if p.name in ("LTX25_VARIANT", "VRAM_MODE")}
+    provider = get_colab_provider()
+    attempts = []
+    launched = []
+    cli_outputs = []
+
+    async def allocate(**kwargs):
+        attempts.append(kwargs["gpu_type"])
+        if kwargs["gpu_type"] == "G4":
+            raise RuntimeError("GPU unavailable")
+
+    async def capture(**kwargs):
+        notebook = kwargs["notebook_path"]
+        cli_output = notebook.with_name(f"{notebook.stem}_output.ipynb")
+        cli_output.write_text("simulated CLI output")
+        cli_outputs.append(cli_output)
+        data = json.loads(notebook.read_text())
+        launched.append("".join(line for c in data["cells"] for line in c["source"]))
+
+    monkeypatch.setattr(provider, "create_session", allocate)
+    monkeypatch.setattr(provider, "exec_notebook", capture)
+    request = RuntimeLaunchRequest(
+        account_id=account.id, notebook_id=nb.id, gpu_type="G4", gpu_strategy="fallback",
+        gpu_candidates=["G4", "L4"], mount_drive=False, params=defaults,
+    )
+    rt = await orchestrator.launch_runtime(db_session, request)
+    running = await orchestrator.wait_until_running(rt.id, timeout_seconds=5)
+    assert attempts == ["G4", "L4"] and running.gpu_type == "L4"
+    assert not cli_outputs[0].exists()
+    effective = json.loads(running.params_json)
+    assert effective["LTX25_VARIANT"].startswith("distilled-int8")
+    assert effective["VRAM_MODE"].startswith("--lowvram")
+    assert 'LTX25_VARIANT = "distilled-int8' in launched[0] and 'VRAM_MODE = "--lowvram' in launched[0]
+    remembered = await db_session.get(NotebookLastConfig, nb.id)
+    assert json.loads(remembered.params_json) == defaults

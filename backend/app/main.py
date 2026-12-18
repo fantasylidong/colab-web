@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import asynccontextmanager, suppress
 from typing import AsyncIterator, Dict
 
 from fastapi import FastAPI, HTTPException, status
@@ -60,9 +61,13 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         # Seeds a fresh database and brings an existing one up to date with this version's built-ins.
         await studio_service.sync_builtin_workflows(db)
     orchestrator.start_watchdog()
+    studio_worker = asyncio.create_task(studio_service.run_queue(), name="studio-dispatch")
     try:
         yield
     finally:
+        studio_worker.cancel()
+        with suppress(asyncio.CancelledError):
+            await studio_worker
         await orchestrator.stop_watchdog()
         await close_db()
 

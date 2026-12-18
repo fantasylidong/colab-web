@@ -1,0 +1,214 @@
+{
+  "id": "qwen-edit-2511-int8",
+  "name": "Qwen Image Edit 2511 · INT8 闪电编辑",
+  "source": "colab-web",
+  "engine_family": "qwen_image",
+  "category": "image",
+  "workflow": {
+    "1": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "qwen_image_edit_2511_int8_convrot.safetensors",
+        "weight_dtype": "default"
+      }
+    },
+    "2": {
+      "class_type": "CLIPLoader",
+      "inputs": {
+        "clip_name": "qwen_2.5_vl_7b_fp8_scaled.safetensors",
+        "type": "qwen_image",
+        "device": "default"
+      }
+    },
+    "3": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "qwen_image_vae.safetensors"
+      }
+    },
+    "8": {
+      "class_type": "ModelSamplingAuraFlow",
+      "inputs": {
+        "shift": 3.1,
+        "model": [
+          "1",
+          0
+        ]
+      }
+    },
+    "6": {
+      "class_type": "LoadImage",
+      "inputs": {
+        "image": ""
+      }
+    },
+    "7": {
+      "class_type": "FluxKontextImageScale",
+      "inputs": {
+        "image": [
+          "6",
+          0
+        ]
+      }
+    },
+    "9": {
+      "class_type": "VAEEncode",
+      "inputs": {
+        "pixels": [
+          "7",
+          0
+        ],
+        "vae": [
+          "3",
+          0
+        ]
+      }
+    },
+    "4": {
+      "class_type": "TextEncodeQwenImageEditPlus",
+      "inputs": {
+        "clip": [
+          "2",
+          0
+        ],
+        "vae": [
+          "3",
+          0
+        ],
+        "image1": [
+          "7",
+          0
+        ],
+        "prompt": ""
+      }
+    },
+    "10": {
+      "class_type": "FluxKontextMultiReferenceLatentMethod",
+      "inputs": {
+        "conditioning": [
+          "4",
+          0
+        ],
+        "reference_latents_method": "index_timestep_zero"
+      }
+    },
+    "5": {
+      "class_type": "TextEncodeQwenImageEditPlus",
+      "inputs": {
+        "clip": [
+          "2",
+          0
+        ],
+        "vae": [
+          "3",
+          0
+        ],
+        "image1": [
+          "7",
+          0
+        ],
+        "prompt": ""
+      }
+    },
+    "11": {
+      "class_type": "FluxKontextMultiReferenceLatentMethod",
+      "inputs": {
+        "conditioning": [
+          "5",
+          0
+        ],
+        "reference_latents_method": "index_timestep_zero"
+      }
+    },
+    "12": {
+      "class_type": "CFGNorm",
+      "inputs": {
+        "model": [
+          "8",
+          0
+        ],
+        "strength": 1.0,
+        "pre_cfg": false
+      }
+    },
+    "13": {
+      "class_type": "LoraLoaderModelOnly",
+      "inputs": {
+        "model": [
+          "12",
+          0
+        ],
+        "lora_name": "Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors",
+        "strength_model": 1.0
+      }
+    },
+    "20": {
+      "class_type": "KSampler",
+      "inputs": {
+        "model": [
+          "13",
+          0
+        ],
+        "latent_image": [
+          "9",
+          0
+        ],
+        "positive": [
+          "10",
+          0
+        ],
+        "negative": [
+          "11",
+          0
+        ],
+        "seed": 1,
+        "steps": 4,
+        "cfg": 1,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": 1.0
+      }
+    },
+    "90": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": [
+          "20",
+          0
+        ],
+        "vae": [
+          "3",
+          0
+        ]
+      }
+    },
+    "99": {
+      "class_type": "SaveImage",
+      "inputs": {
+        "images": [
+          "90",
+          0
+        ],
+        "filename_prefix": "Studio"
+      }
+    }
+  },
+  "mapping": {
+    "image": "6.image",
+    "prompt": "4.prompt",
+    "negative_prompt": "5.prompt",
+    "seed": "20.seed",
+    "steps": "20.steps",
+    "cfg": "20.cfg",
+    "sampler": "20.sampler_name",
+    "scheduler": "20.scheduler"
+  },
+  "defaults": {},
+  "downloads": {
+    "diffusion_models/qwen_image_edit_2511_int8_convrot.safetensors": "https://huggingface.co/Comfy-Org/Qwen-Image-Edit_ComfyUI/resolve/main/split_files/diffusion_models/qwen_image_edit_2511_int8_convrot.safetensors",
+    "text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors": "https://huggingface.co/Comfy-Org/HunyuanVideo_1.5_repackaged/resolve/main/split_files/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors",
+    "vae/qwen_image_vae.safetensors": "https://huggingface.co/Comfy-Org/Qwen-Image_ComfyUI/resolve/main/split_files/vae/qwen_image_vae.safetensors",
+    "loras/Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors": "https://huggingface.co/lightx2v/Qwen-Image-Edit-2511-Lightning/resolve/main/Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors"
+  },
+  "import_notes": "单图编辑，使用 Lightning 4 步 LoRA。"
+}

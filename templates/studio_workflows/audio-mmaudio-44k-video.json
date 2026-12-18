@@ -1,0 +1,195 @@
+{
+  "id": "audio-mmaudio-44k-video",
+  "name": "MMAudio · 视频配音效 · 44.1 kHz",
+  "source": "colab-web",
+  "engine_family": "mmaudio",
+  "category": "video",
+  "tags": [
+    "MMAudio",
+    "音效生成",
+    "音轨替换"
+  ],
+  "workflow": {
+    "1": {
+      "class_type": "LoadVideo",
+      "inputs": {
+        "file": ""
+      }
+    },
+    "2": {
+      "class_type": "Video Slice",
+      "inputs": {
+        "video": [
+          "1",
+          0
+        ],
+        "start_time": 0.0,
+        "duration": 8.0,
+        "strict_duration": false
+      }
+    },
+    "3": {
+      "class_type": "GetVideoComponents",
+      "inputs": {
+        "video": [
+          "2",
+          0
+        ]
+      }
+    },
+    "4": {
+      "class_type": "GetImageSize",
+      "inputs": {
+        "image": [
+          "3",
+          0
+        ]
+      }
+    },
+    "5": {
+      "class_type": "ComfyMathExpression",
+      "inputs": {
+        "expression": "a / b",
+        "values.a": [
+          "4",
+          2
+        ],
+        "values.b": [
+          "3",
+          2
+        ]
+      }
+    },
+    "6": {
+      "class_type": "ComfyMathExpression",
+      "inputs": {
+        "expression": "max(1, ceil(a * 25))",
+        "values.a": [
+          "5",
+          0
+        ]
+      }
+    },
+    "7": {
+      "class_type": "VHS_LoadVideoFFmpeg",
+      "inputs": {
+        "video": "",
+        "force_rate": 25,
+        "custom_width": 384,
+        "custom_height": 384,
+        "start_time": 0.0,
+        "frame_load_cap": [
+          "6",
+          1
+        ]
+      }
+    },
+    "8": {
+      "class_type": "MMAudioModelLoader",
+      "inputs": {
+        "mmaudio_model": "mmaudio_large_44k_v2_fp16.safetensors",
+        "base_precision": "fp16"
+      }
+    },
+    "9": {
+      "class_type": "MMAudioFeatureUtilsLoader",
+      "inputs": {
+        "vae_model": "mmaudio_vae_44k_fp16.safetensors",
+        "synchformer_model": "mmaudio_synchformer_fp16.safetensors",
+        "clip_model": "apple_DFN5B-CLIP-ViT-H-14-384_fp16.safetensors",
+        "mode": "44k",
+        "precision": "fp16"
+      }
+    },
+    "10": {
+      "class_type": "MMAudioSampler",
+      "inputs": {
+        "mmaudio_model": [
+          "8",
+          0
+        ],
+        "feature_utils": [
+          "9",
+          0
+        ],
+        "duration": [
+          "5",
+          0
+        ],
+        "steps": 25,
+        "cfg": 4.5,
+        "seed": 0,
+        "prompt": "",
+        "negative_prompt": "",
+        "mask_away_clip": false,
+        "force_offload": true,
+        "images": [
+          "7",
+          0
+        ]
+      }
+    },
+    "11": {
+      "class_type": "CreateVideo",
+      "inputs": {
+        "images": [
+          "3",
+          0
+        ],
+        "fps": [
+          "3",
+          2
+        ],
+        "audio": [
+          "10",
+          0
+        ],
+        "bit_depth": 8
+      }
+    },
+    "12": {
+      "class_type": "SaveVideo",
+      "inputs": {
+        "video": [
+          "11",
+          0
+        ],
+        "filename_prefix": "video/MMAudio",
+        "format": "mp4",
+        "format.codec": "h264"
+      }
+    }
+  },
+  "mapping": {
+    "source_video": [
+      "1.file",
+      "7.video"
+    ],
+    "start_sec": [
+      "2.start_time",
+      "7.start_time"
+    ],
+    "duration_sec": "2.duration",
+    "prompt": "10.prompt",
+    "negative_prompt": "10.negative_prompt",
+    "seed": "10.seed",
+    "steps": "10.steps",
+    "cfg": "10.cfg"
+  },
+  "defaults": {
+    "start_sec": 0.0,
+    "duration_sec": 8.0
+  },
+  "downloads": {
+    "mmaudio/mmaudio_large_44k_v2_fp16.safetensors": "https://huggingface.co/Kijai/MMAudio_safetensors/resolve/main/mmaudio_large_44k_v2_fp16.safetensors",
+    "mmaudio/mmaudio_vae_44k_fp16.safetensors": "https://huggingface.co/Kijai/MMAudio_safetensors/resolve/main/mmaudio_vae_44k_fp16.safetensors",
+    "mmaudio/mmaudio_synchformer_fp16.safetensors": "https://huggingface.co/Kijai/MMAudio_safetensors/resolve/main/mmaudio_synchformer_fp16.safetensors",
+    "mmaudio/apple_DFN5B-CLIP-ViT-H-14-384_fp16.safetensors": "https://huggingface.co/Kijai/MMAudio_safetensors/resolve/main/apple_DFN5B-CLIP-ViT-H-14-384_fp16.safetensors"
+  },
+  "plugins": [
+    "kijai/ComfyUI-MMAudio",
+    "Kosinkadink/ComfyUI-VideoHelperSuite"
+  ],
+  "import_notes": "将所选片段的原声替换为按画面与提示词生成的音效；建议每次处理 1–8 秒。保留原画面和帧率，单独以 25 fps 提取音效参考。需 ComfyUI-MMAudio、Video Helper Suite 和 FFmpeg；首次运行插件会另行下载 NVIDIA BigVGAN v2。",
+  "reference": "https://github.com/kijai/ComfyUI-MMAudio/blob/8eaeb72edc3aaf2059b57f2d96a1f6f689f19ae2/example_workflows/mmaudio_test.json"
+}
